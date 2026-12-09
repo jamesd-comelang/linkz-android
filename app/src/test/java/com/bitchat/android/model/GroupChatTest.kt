@@ -471,4 +471,85 @@ class GroupChatTest {
         val decoded = GroupChat.decodeJoinPayload(GroupChat.encodeJoinPayload(payload))
         assertEquals(payload, decoded)
     }
+
+    // MARK: - S2: removal cutoffs, roster deltas, removal notices
+
+    @Test
+    fun `removal cutoff resolves per member and is case-insensitive`() {
+        val record = sampleRecord().copy(
+            removalCutoffs = mapOf("d".repeat(64) to 7L)
+        )
+        assertEquals(7L, record.removalCutoffFor("d".repeat(64)))
+        assertEquals(7L, record.removalCutoffFor("D".repeat(64)))
+        assertNull(record.removalCutoffFor("a".repeat(64)))
+    }
+
+    @Test
+    fun `roster hash changes when a removal cutoff is added`() {
+        val record = sampleRecord()
+        val before = GroupChat.computeRosterHash(record, 1, 1)
+        val after = GroupChat.computeRosterHash(
+            record.copy(removalCutoffs = mapOf("d".repeat(64) to 7L)), 1, 2
+        )
+        assertNotNull(before)
+        assertNotNull(after)
+        assertNotEquals(before, after)
+        // Same cutoffs in a different map order hash the same (sorted).
+        val reordered = GroupChat.computeRosterHash(
+            record.copy(removalCutoffs = mapOf("d".repeat(64) to 7L, "e".repeat(64) to 3L)), 1, 2
+        )
+        val reorderedAgain = GroupChat.computeRosterHash(
+            record.copy(removalCutoffs = mapOf("e".repeat(64) to 3L, "d".repeat(64) to 7L)), 1, 2
+        )
+        assertEquals(reordered, reorderedAgain)
+    }
+
+    @Test
+    fun `record decode normalizes a missing removal cutoffs map (S1 json)`() {
+        val record = sampleRecord()
+        // S1 wrote records before removalCutoffs existed: strip the field.
+        val s1Json = GroupChat.encodeRecord(record).replace(",\"removalCutoffs\":{}", "")
+        val decoded = GroupChat.decodeRecord(s1Json)
+        assertNotNull(decoded)
+        assertEquals(emptyMap<String, Long>(), decoded!!.removalCutoffs)
+        assertNull(decoded.removalCutoffFor("d".repeat(64)))
+    }
+
+    @Test
+    fun `roster delta json round-trips`() {
+        val delta = GroupRosterDelta(
+            added = listOf(sampleMember(3, "e")),
+            removed = listOf(GroupRemovedEntry("d".repeat(64), 7L))
+        )
+        val decoded = GroupChat.decodeRosterDelta(GroupChat.encodeRosterDelta(delta))
+        assertEquals(delta, decoded)
+        assertNull(GroupChat.decodeRosterDelta("not json"))
+        assertNull(GroupChat.decodeRosterDelta(null))
+    }
+
+    @Test
+    fun `removal notice signs, verifies, and rejects tampering`() {
+        val notice = GroupRemovalNotice(
+            groupId = GroupChat.generateGroupId(),
+            rosterRevision = 4L,
+            ownerIdentity = "a".repeat(64)
+        ).withSignature(fakeSigner)!!
+        assertTrue(notice.verifySignature("c".repeat(64), fakeVerifier))
+        // Tamper with the revision: the signature no longer matches.
+        assertFalse(notice.copy(rosterRevision = 5L).verifySignature("c".repeat(64), fakeVerifier))
+        // Tamper with the group: the signature no longer matches.
+        assertFalse(notice.copy(groupId = GroupChat.generateGroupId()).verifySignature("c".repeat(64), fakeVerifier))
+        // Unsigned: never verifies.
+        assertFalse(
+            GroupRemovalNotice(
+                groupId = notice.groupId,
+                rosterRevision = 4L,
+                ownerIdentity = "a".repeat(64)
+            ).verifySignature("c".repeat(64), fakeVerifier)
+        )
+        // Round-trip through JSON.
+        val decoded = GroupChat.decodeRemovalNotice(GroupChat.encodeRemovalNotice(notice))
+        assertEquals(notice, decoded)
+        assertNull(GroupChat.decodeRemovalNotice("not json"))
+    }
 }

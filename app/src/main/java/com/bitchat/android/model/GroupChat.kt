@@ -74,9 +74,13 @@ const val GROUP_NAME_MAX_CHARS: Int = 30
 /** DM content prefix for a group key-bundle push. A DM whose content starts with this is a bundle, not a chat message. */
 const val GROUP_BUNDLE_DM_PREFIX: String = "linkz-group-bundle-v1:"
 
+/** DM content prefix for an owner-signed removal notice. A DM whose content starts with this is a notice, not a chat message. */
+const val GROUP_REMOVAL_DM_PREFIX: String = "linkz-group-removed-v1:"
+
 /** Domain labels for canonical serialization (see the file header). */
 const val GROUP_BUNDLE_SIGN_DOMAIN: String = "LinkZ-Group-KeyBundle-v1"
 const val GROUP_CONTROL_SIGN_DOMAIN: String = "LinkZ-Group-Control-v1"
+const val GROUP_REMOVAL_NOTICE_SIGN_DOMAIN: String = "LinkZ-Group-RemovalNotice-v1"
 const val GROUP_ENVELOPE_AAD_DOMAIN: String = "LinkZ-Group-Envelope-v1"
 const val GROUP_ROSTER_HASH_DOMAIN: String = "LinkZ-Group-Roster-v1"
 
@@ -126,6 +130,12 @@ data class GroupAnnouncement(
  * The authoritative group state. Pending invitees are NOT roster members and
  * never appear here. Removed/left entries stay as tombstones for historical
  * authorization and are never re-authorized to send or receive keys.
+ * [removalCutoffs] records, per removed member's Noise key hex (lowercase),
+ * the highest per-sender sequence the owner had observed when that member
+ * was removed (plan §1.4 sequence cutoff, decided 2026-12-09): a receiver
+ * accepts an old-key message from the removed member at or below the cutoff
+ * and drops any above it. Absent from S1 JSON — decoded as empty (see
+ * [GroupChat.decodeRecord]).
  */
 data class GroupRecord(
     val groupId: String,
@@ -136,7 +146,8 @@ data class GroupRecord(
     val latestAnnouncement: GroupAnnouncement? = null,
     val rosterRevision: Long = 1L,
     val controlSequence: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val removalCutoffs: Map<String, Long> = emptyMap()
 ) {
     /** The owner entry, or null when the roster is malformed. */
     fun ownerEntry(): GroupMember? =
@@ -153,6 +164,10 @@ data class GroupRecord(
     /** Roster entry for a Nostr pubkey hex, any status. */
     fun memberForNostrPubkey(nostrPubkeyHex: String): GroupMember? =
         members.firstOrNull { it.nostrPubkeyHex.equals(nostrPubkeyHex, ignoreCase = true) }
+
+    /** The removal cutoff for a member's Noise key hex, or null when the member was never removed. */
+    fun removalCutoffFor(noiseKeyHex: String): Long? =
+        removalCutoffs[noiseKeyHex.lowercase()]
 }
 
 /**
@@ -301,12 +316,72 @@ data class GroupControlEvent(
 }
 
 /**
- * What the owner sends a new member by DM at add time (instant-add, plan
- * v14): the owner-signed key bundle plus the signed full-state snapshot.
- * A delta cannot bootstrap a member with no prior state, so the snapshot is
- * what gives them the roster. Serialized as JSON behind the
- * [GROUP_BUNDLE_DM_PREFIX] in a DM's content.
+ * One removed member in a roster delta: the Noise key hex plus the
+ * sequence cutoff the owner had observed for them at removal (plan §1.4).
  */
+data class GroupRemovedEntry(
+    val noiseKeyHex: String,
+    val cutoffSequence: Long
+)
+
+/**
+ * The action-specific delta of a membership control event (plan §1.4):
+ * members added and members removed by one roster revision. The roster
+ * itself travels in snapshots; a delta carries only what changed.
+ */
+data class GroupRosterDelta(
+    val added: List<GroupMember> = emptyList(),
+    val removed: List<GroupRemovedEntry> = emptyList()
+)
+
+/**
+ * An owner-signed removal notice, sent to the removed member by pairwise
+ * DM (plan §1.5). The transition itself is encrypted under the new key the
+ * removed member never receives, so without this notice they could not
+ * learn of the removal. The signature is what stops any member from
+ * griefing another into deleting their local copy: an unsigned notice is
+ * ignored. Carries the group, the roster revision of the removal, and the
+ * owner identity; the receiver verifies it against the owner entry's
+ * Ed25519 key in its local record.
+ */
+data class GroupRemovalNotice(
+    val groupId: String,
+    val rosterRevision: Long,
+    /** The owner's Noise key hex (the owner identity). */
+    val ownerIdentity: String,
+    /** Hex of the owner's Ed25519 signature over [canonicalBytesForSigning]. Empty until signed. */
+    val signatureHex: String = ""
+) {
+    /** Canonical bytes the owner signature covers. Domain-separated, length-prefixed, fixed field order. */
+    fun canonicalBytesForSigning(): ByteArray = GroupChat.canonicalBytes(
+        GROUP_REMOVAL_NOTICE_SIGN_DOMAIN,
+        groupId,
+        rosterRevision.toString(),
+        ownerIdentity
+    )
+
+    /** Verify the notice signature against the owner's Ed25519 signing public key. */
+    fun verifySignature(
+        ownerSigningKeyHex: String,
+        verifier: (ByteArray, ByteArray, ByteArray) -> Boolean
+    ): Boolean {
+        val signature = signatureHex.hexToBytesOrNull() ?: return false
+        if (signature.isEmpty()) return false
+        val publicKey = ownerSigningKeyHex.hexToBytesOrNull() ?: return false
+        if (publicKey.isEmpty()) return false
+        return try {
+            verifier(signature, canonicalBytesForSigning(), publicKey)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Copy with the owner's signature attached. */
+    fun withSignature(signer: (ByteArray) -> ByteArray?): GroupRemovalNotice? {
+        val signature = signer(canonicalBytesForSigning()) ?: return null
+        return copy(signatureHex = signature.toHexString())
+    }
+}
 data class GroupJoinPayload(
     val bundle: GroupKeyBundle,
     val snapshot: GroupControlEvent
@@ -457,10 +532,11 @@ object GroupChat {
 
     /**
      * The canonical roster hash. It commits to the roster, group name, owner
-     * identity, owner epoch, current key version, latest announcement, and
-     * lifecycle status — everything the owner signature must cover except
-     * the revision/sequence fields themselves (to avoid circular hashing).
-     * Members are hashed in `seq` order.
+     * identity, owner epoch, current key version, latest announcement,
+     * lifecycle status, and removal cutoffs — everything the owner
+     * signature must cover except the revision/sequence fields themselves
+     * (to avoid circular hashing). Members are hashed in `seq` order;
+     * cutoffs in Noise-key order.
      */
     fun computeRosterHash(
         record: GroupRecord,
@@ -481,6 +557,10 @@ object GroupChat {
                     member.seq.toString()
                 ).joinToString(",")
             }
+        val cutoffFields = record.removalCutoffs
+            .entries
+            .sortedBy { it.key.lowercase() }
+            .joinToString("|") { (noiseKeyHex, cutoff) -> "${noiseKeyHex.lowercase()}=$cutoff" }
         val bytes = canonicalBytes(
             GROUP_ROSTER_HASH_DOMAIN,
             record.groupId,
@@ -493,7 +573,8 @@ object GroupChat {
             announcement?.rosterRevision?.toString() ?: "",
             announcement?.controlSequence?.toString() ?: "",
             announcement?.timestamp?.toString() ?: "",
-            memberFields
+            memberFields,
+            cutoffFields
         )
         return sha256Hex(bytes)
     }
@@ -522,9 +603,17 @@ object GroupChat {
 
     fun encodeRecord(record: GroupRecord): String = gson.toJson(record)
 
+    /**
+     * Decode a record. A record written by S1 (before `removalCutoffs`
+     * existed) decodes with a null map — Gson leaves absent fields null
+     * instead of applying the Kotlin default — so normalize it to empty
+     * here, never let a null map reach a caller.
+     */
     fun decodeRecord(json: String): GroupRecord? {
         return try {
-            gson.fromJson(json, GroupRecord::class.java)?.takeIf { isValidGroupId(it.groupId) }
+            gson.fromJson(json, GroupRecord::class.java)
+                ?.let { it.copy(removalCutoffs = it.removalCutoffs ?: emptyMap()) }
+                ?.takeIf { isValidGroupId(it.groupId) }
         } catch (_: Exception) {
             null
         }
@@ -565,7 +654,7 @@ object GroupChat {
     /** Encode a group-records map (groupId → record) for DataManager prefs. */
     fun encodeRecords(records: Map<String, GroupRecord>): String = gson.toJson(records)
 
-    /** Decode a group-records map. Malformed entries are dropped, never fatal. */
+    /** Decode a group-records map. Malformed entries are dropped, never fatal. S1 JSON normalizes like [decodeRecord]. */
     fun decodeRecords(json: String?): Map<String, GroupRecord> {
         if (json.isNullOrBlank()) return emptyMap()
         return try {
@@ -574,8 +663,36 @@ object GroupChat {
             ).type
             val parsed: Map<String, GroupRecord> = gson.fromJson(json, type) ?: return emptyMap()
             parsed.filterKeys { isValidGroupId(it) }
+                .mapValues { (_, record) -> record.copy(removalCutoffs = record.removalCutoffs ?: emptyMap()) }
         } catch (_: Exception) {
             emptyMap()
+        }
+    }
+
+    fun encodeRosterDelta(delta: GroupRosterDelta): String = gson.toJson(delta)
+
+    /** Decode a roster delta. Malformed JSON yields null; absent lists normalize to empty. */
+    fun decodeRosterDelta(json: String?): GroupRosterDelta? {
+        if (json.isNullOrBlank()) return null
+        return try {
+            gson.fromJson(json, GroupRosterDelta::class.java)?.let {
+                it.copy(added = it.added ?: emptyList(), removed = it.removed ?: emptyList())
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun encodeRemovalNotice(notice: GroupRemovalNotice): String = gson.toJson(notice)
+
+    /** Decode a removal notice. Malformed JSON or a bad group ID yields null. */
+    fun decodeRemovalNotice(json: String?): GroupRemovalNotice? {
+        if (json.isNullOrBlank()) return null
+        return try {
+            gson.fromJson(json, GroupRemovalNotice::class.java)
+                ?.takeIf { isValidGroupId(it.groupId) }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -767,6 +884,21 @@ internal fun String.hexToBytesOrNull(): ByteArray? {
  */
 fun interface GroupBundleConsumer {
     fun tryConsumeBundle(
+        senderPeerID: String?,
+        senderNostrPubkeyHex: String?,
+        content: String
+    ): Boolean
+}
+
+/**
+ * DM content that carries an owner-signed removal notice. Implemented by
+ * `services/GroupKeyManager` and consulted by both DM receive paths next
+ * to the bundle consumer: a consumed notice never reaches the DM
+ * transcript. Same contract as [GroupBundleConsumer] — true when the
+ * content carried the removal prefix (valid or not).
+ */
+fun interface GroupRemovalNoticeConsumer {
+    fun tryConsumeRemovalNotice(
         senderPeerID: String?,
         senderNostrPubkeyHex: String?,
         content: String
