@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,6 +70,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import com.bitchat.android.BuildConfig
+import com.bitchat.android.favorites.FavoritesPersistenceService
+import com.bitchat.android.services.ContactIdentityResolver
 import com.bitchat.android.geohash.ChannelID
 import com.bitchat.android.ui.AboutSheet
 import com.bitchat.android.ui.ChatScreen
@@ -477,6 +481,9 @@ private fun LinkzChatsTab(
     var showJoinChannelDialog by remember { mutableStateOf(false) }
     var joinChannelName by remember { mutableStateOf("") }
     var showNewChatPicker by remember { mutableStateOf(false) }
+    var showNewGroupDialog by remember { mutableStateOf(false) }
+    var newGroupName by remember { mutableStateOf("") }
+    var selectedGroupMembers by remember { mutableStateOf(setOf<String>()) }
     var showAddContactsSheet by remember { mutableStateOf(false) }
     var showAddByIdDialog by remember { mutableStateOf(false) }
     var addByIdInput by remember { mutableStateOf("") }
@@ -583,6 +590,23 @@ private fun LinkzChatsTab(
                 onClick = {
                     showAddMenu = false
                     showNewChatPicker = true
+                }
+            )
+            HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
+            DropdownMenuItem(
+                text = { Text(text = "New Group", color = Color.White) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Group,
+                        contentDescription = null,
+                        tint = Color.White
+                    )
+                },
+                onClick = {
+                    showAddMenu = false
+                    newGroupName = ""
+                    selectedGroupMembers = emptySet()
+                    showNewGroupDialog = true
                 }
             )
             HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
@@ -724,6 +748,130 @@ private fun LinkzChatsTab(
                 confirmButton = {},
                 dismissButton = {
                     TextButton(onClick = { showNewChatPicker = false }) {
+                        Text(text = "Cancel")
+                    }
+                }
+            )
+        }
+        // Group create (S1 spine): name plus at least 2 contacts. Only a
+        // mutual favorite with a known Nostr key can be added — the key
+        // bundle push rides the DM path, which needs both — so everyone
+        // else is shown greyed out and cannot be picked.
+        if (showNewGroupDialog) {
+            val groupEligibleNoiseHex = remember(people) {
+                people.mapNotNull { contact ->
+                    val status = runCatching {
+                        FavoritesPersistenceService.shared.getFavoriteStatus(contact.peerID)
+                    }.getOrNull() ?: return@mapNotNull null
+                    if (!status.isMutual || status.peerNostrPublicKey == null) {
+                        return@mapNotNull null
+                    }
+                    contact.id to ContactIdentityResolver.noiseKeyHex(
+                        status.peerNoisePublicKey
+                    )
+                }.toMap()
+            }
+            AlertDialog(
+                onDismissRequest = { showNewGroupDialog = false },
+                title = { Text(text = "New Group") },
+                text = {
+                    Column {
+                        TextField(
+                            value = newGroupName,
+                            onValueChange = { newGroupName = it },
+                            placeholder = { Text(text = "Group name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Pick at least 2 contacts. Only contacts " +
+                                "can be added to a group.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                        )
+                        if (people.isEmpty()) {
+                            Text(
+                                text = "No contacts yet. Add a friend first.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.heightIn(max = 300.dp)
+                            ) {
+                                items(people, key = { it.id.lowercase() }) { contact ->
+                                    val noiseHex = groupEligibleNoiseHex[contact.id]
+                                    val selected = contact.id in selectedGroupMembers
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = noiseHex != null) {
+                                                selectedGroupMembers =
+                                                    if (selected) selectedGroupMembers - contact.id
+                                                    else selectedGroupMembers + contact.id
+                                            }
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Checkbox(
+                                            checked = selected,
+                                            onCheckedChange = if (noiseHex == null) null else { checked ->
+                                                selectedGroupMembers =
+                                                    if (checked) selectedGroupMembers + contact.id
+                                                    else selectedGroupMembers - contact.id
+                                            },
+                                            enabled = noiseHex != null
+                                        )
+                                        LinkzAvatar(
+                                            name = contact.displayName,
+                                            color = linkzAvatarColor(contact.id),
+                                            size = 40.dp,
+                                            photo = peerPhotos[contact.id]
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = contact.displayName,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = if (noiseHex == null) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = newGroupName.isNotBlank() &&
+                            selectedGroupMembers.size >= 2,
+                        onClick = {
+                            val noiseHexes = selectedGroupMembers.mapNotNull {
+                                groupEligibleNoiseHex[it]
+                            }
+                            val record = viewModel.createGroup(
+                                newGroupName.trim(),
+                                noiseHexes
+                            )
+                            if (record != null) {
+                                showNewGroupDialog = false
+                                newGroupName = ""
+                                selectedGroupMembers = emptySet()
+                                viewModel.showPrivateChatSheet(record.groupId)
+                            }
+                        }
+                    ) {
+                        Text(text = "Create")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showNewGroupDialog = false }) {
                         Text(text = "Cancel")
                     }
                 }

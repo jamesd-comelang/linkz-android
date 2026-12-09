@@ -1718,6 +1718,10 @@ fun PrivateChatContent(
     // Cached profile photos and nicknames of peers (background profile sync).
     val peerPhotos by viewModel.peerPhotos.collectAsStateWithLifecycle()
     val peerProfileNicknames by viewModel.peerProfileNicknames.collectAsStateWithLifecycle()
+    // Group records by group id (S1 spine). A group chat shows its name as
+    // the title, never a member name.
+    val isGroup = com.bitchat.android.model.GroupChat.isGroupId(peerID)
+    val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
 
     val contactResolution = remember(peerID, connectedPeers, favoritePeers) {
         ContactDirectory.resolve(peerID)
@@ -1755,8 +1759,10 @@ fun PrivateChatContent(
             ?: favoriteRelationship?.peerNickname?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
             ?: viewModel.resolvePeerDisplayNameForFingerprint(peerID)
     }
-    val titleText = remember(peerID, peerNicknames, favoriteRelationship) {
-        if (isNostrPeer) {
+    val titleText = remember(peerID, peerNicknames, favoriteRelationship, groupRecords) {
+        if (isGroup) {
+            groupRecords[peerID]?.groupName ?: peerID.take(12)
+        } else if (isNostrPeer) {
             val gh = GeohashConversationRegistry.get(peerID) ?: "geohash"
             val fullPubkey = GeohashAliasRegistry.get(peerID) ?: ""
             val name = if (fullPubkey.isNotEmpty()) {
@@ -1822,7 +1828,8 @@ fun PrivateChatContent(
                         currentUserNickname = nickname,
                         meshService = viewModel.meshServiceFacade,
                         modifier = Modifier.weight(1f),
-                        conversationKey = "dm:$peerID",
+                        conversationKey = if (isGroup) "group:$peerID" else "dm:$peerID",
+                        isGroup = isGroup,
                         peerPhoto = peerPhotos[conversationID] ?: peerPhotos[peerID],
                         ownPhoto = viewModel.loadAvatarBitmap(),
                         forceScrollToBottom = forceScrollToBottom,
@@ -1884,7 +1891,10 @@ fun PrivateChatContent(
                         currentChannel = null,
                         nickname = nickname,
                         colorScheme = colorScheme,
-                        showMediaButtons = true
+                        // Groups send text only in S1: no voice notes, no
+                        // photos, no files, so the voice toggle and the "+"
+                        // attach panel stay hidden.
+                        showMediaButtons = !isGroup
                     )
                 }
 
@@ -1894,22 +1904,26 @@ fun PrivateChatContent(
                 // state stays visible in the verification sheet itself.
                 val dismiss = LocalSheetDismiss.current
                 val headerMenuItems = buildList {
-                    add(
-                        ConversationHeaderMenuItem(
-                            label = stringResource(
-                                if (isFavorite) R.string.cd_remove_favorite
-                                else R.string.cd_add_favorite
-                            ),
-                            onClick = { viewModel.toggleFavorite(peerID) }
-                        )
-                    )
-                    if (!isNostrPeer && !isNostrReachableFavorite) {
+                    // Groups have no favorite star and no Noise verification:
+                    // membership is the roster, not a 1:1 relationship.
+                    if (!isGroup) {
                         add(
                             ConversationHeaderMenuItem(
-                                label = stringResource(R.string.verify_title),
-                                onClick = { viewModel.showSecurityVerificationSheet() }
+                                label = stringResource(
+                                    if (isFavorite) R.string.cd_remove_favorite
+                                    else R.string.cd_add_favorite
+                                ),
+                                onClick = { viewModel.toggleFavorite(peerID) }
                             )
                         )
+                        if (!isNostrPeer && !isNostrReachableFavorite) {
+                            add(
+                                ConversationHeaderMenuItem(
+                                    label = stringResource(R.string.verify_title),
+                                    onClick = { viewModel.showSecurityVerificationSheet() }
+                                )
+                            )
+                        }
                     }
                     add(
                         ConversationHeaderMenuItem(

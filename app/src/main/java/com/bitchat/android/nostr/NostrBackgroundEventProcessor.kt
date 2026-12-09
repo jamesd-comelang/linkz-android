@@ -89,6 +89,15 @@ internal class NostrBackgroundEventProcessor(
         scope.launch {
             AppStateStore.selectedPrivateChatPeer.collect(state::setSelectedPrivateChatPeer)
         }
+        scope.launch {
+            // A group that arrives by bundle DM (or is created on this
+            // device) must open its broadcast subscription even while the
+            // UI is closed. The runtime no-ops until it is initialized, so
+            // the first emission — during construction — is harmless.
+            groupKeyManager.groupRecordsFlow.collect {
+                NostrBackgroundRuntime.refreshGroupSubscriptions()
+            }
+        }
     }
 
     fun onAccountDm(event: NostrEvent, identity: NostrIdentity) {

@@ -3,6 +3,7 @@ package com.bitchat.android.ui
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.BitchatMessageType
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.GroupChat
 import com.bitchat.android.services.PrivateMessageArrivalOrder
 
 /**
@@ -38,7 +39,10 @@ internal fun buildConversationSummaries(
     persistedUnreadCounts: Map<String, Int> = emptyMap(),
     // Voice-clip lengths by message id, probed once per clip (see
     // AudioDurationCache). Without an entry the preview is just "[Audio]".
-    audioDurations: Map<String, Int> = emptyMap()
+    audioDurations: Map<String, Int> = emptyMap(),
+    // Group names by group id. A group row shows its name, never the last
+    // sender's name; without an entry the group falls back to the DM rule.
+    groupNames: Map<String, String> = emptyMap()
 ): List<ConversationSummary> {
     if (privateChats.isEmpty()) return emptyList()
 
@@ -103,7 +107,9 @@ internal fun buildConversationSummaries(
         val isNostrConversation = nostrPubkey != null ||
             aliases.any(::isNostrConversationKey) ||
             isNostrConversationKey(conversationID)
-        val displayName = latestIncoming
+        val isGroup = GroupChat.isGroupId(conversationID)
+        val displayName = groupNames[conversationID]
+            ?: latestIncoming
             ?.sender
             ?.takeIf { it.isNotBlank() }
             ?: latest.recipientNickname
@@ -113,6 +119,16 @@ internal fun buildConversationSummaries(
             }
             ?: conversationID.take(12)
 
+        // Incoming group messages are prefixed with the sender's name,
+        // WeChat-style ("Bob: hi"); outgoing ones and DMs keep the plain
+        // preview, since the reader already knows who sent them.
+        val latestPreview = latest.conversationPreview(audioDurations[latest.id])
+        val preview = if (isGroup && !isOutgoing(latest) && latest.sender != "system") {
+            "${latest.sender}: $latestPreview"
+        } else {
+            latestPreview
+        }
+
         ConversationSummary(
             conversationID = conversationID,
             displayName = displayName,
@@ -121,10 +137,13 @@ internal fun buildConversationSummaries(
                 PrivateMessageArrivalOrder.receivedAtOf(latest.id) ?: latest.timestamp.time,
             latestActivityOrder = activityOrder(latest),
             latestMessageType = latest.type,
-            latestMessagePreview = latest.conversationPreview(audioDurations[latest.id]),
+            latestMessagePreview = preview,
             latestMessageIsOutgoing = isOutgoing(latest),
             latestDeliveryStatus = latest.deliveryStatus,
-            transport = if (isNostrConversation) {
+            transport = if (isGroup) {
+                // Group chat is Nostr-only by design (plan v15 §1.4).
+                DirectMessageTransport.NOSTR
+            } else if (isNostrConversation) {
                 DirectMessageTransport.NOSTR
             } else {
                 DirectMessageTransport.MESH

@@ -61,7 +61,7 @@ class GroupMessageSenderTest {
                 if (failPost) throw RuntimeException("relay down")
                 posted += event
             },
-            deliverEcho = { echoes += it }
+            deliverEcho = { _, echo -> echoes += echo }
         )
     }
 

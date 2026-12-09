@@ -163,13 +163,15 @@ fun formatMessageHeaderAnnotatedString(
     currentUserNickname: String,
     myPeerID: String,
     contentColor: Color,
-    includeSender: Boolean = true
+    includeSender: Boolean = true,
+    /** True for a group chat: private messages still show the sender. */
+    isGroup: Boolean = false
 ): AnnotatedString {
     if (message.sender == "system") {
         return formatSystemMessage(message, contentColor)
     }
 
-    if (!includeSender || message.isPrivate) {
+    if (!includeSender || (message.isPrivate && !isGroup)) {
         return AnnotatedString("")
     }
 

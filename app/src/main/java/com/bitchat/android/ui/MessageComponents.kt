@@ -252,7 +252,13 @@ fun MessagesList(
      */
     peerPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     /** Our own cached profile photo, shown beside our messages. */
-    ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null
+    ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
+    /**
+     * True when this list is a group chat. Group messages are private
+     * (isPrivate = true) yet show the sender's name, WeChat-group style,
+     * unlike 1:1 DMs which show no name.
+     */
+    isGroup: Boolean = false
 ) {
     val resolvedMentionPeerIdentities = mentionPeerIdentities
         ?: rememberMentionPeerIdentities(messages, conversationKey = conversationKey)
@@ -409,6 +415,7 @@ fun MessagesList(
                 meshService = meshService,
                 mentionPeerIdentities = resolvedMentionPeerIdentities,
                 showSender = !isGrouped,
+                isGroup = isGroup,
                 bubbles = bubbles.isBubbles,
                 spamVerdict = spamFlags[message.id],
                 peerPhoto = peerPhoto,
@@ -448,6 +455,8 @@ fun MessageItem(
     mentionPeerIdentities: Map<String, PeerIdentity> = emptyMap(),
     showSender: Boolean = true,
     bubbles: Boolean = false,
+    /** True for a group chat: private messages still show the sender. */
+    isGroup: Boolean = false,
     /** Set when the spam filter's debug bypass let this message through; tints the row red. */
     spamVerdict: SpamVerdict? = null,
     topSpacing: Dp = 0.dp,
@@ -551,6 +560,7 @@ fun MessageItem(
                     mentionPeerIdentities = mentionPeerIdentities,
                     colorScheme = colorScheme,
                     showSender = showSender,
+                    isGroup = isGroup,
                     bubbles = bubbles,
                     onNicknameClick = onNicknameClick,
                     onMessageLongPress = onMessageLongPress,
@@ -631,6 +641,8 @@ private fun SpamVerdict.debugLabel(): String = when (this) {
         colorScheme: ColorScheme,
         showSender: Boolean,
         bubbles: Boolean = false,
+        /** True for a group chat: private messages still show the sender. */
+        isGroup: Boolean = false,
         onNicknameClick: ((String) -> Unit)?,
         onMessageLongPress: ((BitchatMessage) -> Unit)?,
         onCancelTransfer: ((BitchatMessage) -> Unit)?,
@@ -703,7 +715,8 @@ private fun SpamVerdict.debugLabel(): String = when (this) {
                 currentUserNickname = currentUserNickname,
                 myPeerID = meshService.myPeerID,
                 contentColor = colorScheme.onSurface,
-                includeSender = showSender
+                includeSender = showSender,
+                isGroup = isGroup
             )
             val haptic = LocalHapticFeedback.current
             if (headerText.isNotEmpty()) {
@@ -828,6 +841,7 @@ private fun SpamVerdict.debugLabel(): String = when (this) {
         mentionPeerIdentities = mentionPeerIdentities,
         colorScheme = colorScheme,
         showSender = showSender,
+        isGroup = isGroup,
         bubbles = bubbles,
         onNicknameClick = onNicknameClick,
         onMessageLongPress = onMessageLongPress,
@@ -847,6 +861,8 @@ internal fun TextMessageLayout(
     modifier: Modifier = Modifier,
     showSender: Boolean = true,
     bubbles: Boolean = false,
+    /** True for a group chat: private messages still show the sender. */
+    isGroup: Boolean = false,
     bodyContent: String = message.content,
 ) {
     val palette = LocalBitchatPalette.current
@@ -888,6 +904,7 @@ internal fun TextMessageLayout(
             bodyText = bodyText,
             isSelf = isSelf,
             showSender = showSender,
+            isGroup = isGroup,
             onNicknameClick = onNicknameClick,
             onLongPress = handleLongPress,
             modifier = modifier,
@@ -896,8 +913,10 @@ internal fun TextMessageLayout(
     }
 
     // Channel only: plain grey nickname above the body. DMs show no name at all.
+    // Group chats show the sender too, WeChat-group style, even though the
+    // messages are private.
     val labelText = remember(message, colorScheme.onSurfaceVariant) {
-        if (showSender && !isSelf && !message.isPrivate) {
+        if (showSender && !isSelf && (!message.isPrivate || isGroup)) {
             formatChannelSenderLabel(
                 message = message,
                 isSelf = false,
@@ -984,6 +1003,7 @@ private fun BubbleTextMessageLayout(
     bodyText: AnnotatedString,
     isSelf: Boolean,
     showSender: Boolean,
+    isGroup: Boolean = false,
     onNicknameClick: ((String) -> Unit)?,
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1003,8 +1023,10 @@ private fun BubbleTextMessageLayout(
     }
 
     // Channel only: the sender's plain nickname above the bubble. DMs show no name.
+    // Group chats show the sender too, WeChat-group style, even though the
+    // messages are private.
     val labelText = remember(message, colorScheme.onSurfaceVariant) {
-        if (showSender && !isSelf && !message.isPrivate) {
+        if (showSender && !isSelf && (!message.isPrivate || isGroup)) {
             formatChannelSenderLabel(
                 message = message,
                 isSelf = false,

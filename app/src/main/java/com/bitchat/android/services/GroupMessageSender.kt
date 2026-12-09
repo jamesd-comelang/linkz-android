@@ -37,7 +37,10 @@ class GroupMessageSender internal constructor(
     application: Application,
     private val keyManager: GroupKeyManager = GroupKeyManager.getInstance(application),
     private val postEvent: ((NostrEvent) -> Unit)? = null,
-    var deliverEcho: (BitchatMessage) -> Unit = {}
+    // The echo carries the sender's own peer id, not the group id, so the
+    // group id travels alongside it: the caller stores the echo under the
+    // group conversation. Defaults to a no-op until the UI layer wires it.
+    var deliverEcho: (String, BitchatMessage) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "GroupSend"
@@ -158,7 +161,7 @@ class GroupMessageSender internal constructor(
         }
         keyManager.markOutboxSent(message.id)
         val sent = message.copy(deliveryStatus = DeliveryStatus.Sent)
-        deliverEcho(sent)
+        deliverEcho(groupId, sent)
         Log.d(TAG, "sendGroupMessage: ${groupId.take(16)}… seq $sequence v$version")
         return sent
     }

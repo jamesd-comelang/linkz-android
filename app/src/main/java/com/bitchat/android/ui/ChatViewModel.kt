@@ -335,6 +335,25 @@ class ChatViewModel(
     private val _audioDurations =
         MutableStateFlow<Map<String, Int>>(emptyMap())
 
+    // Group chat (S1 spine): key store + bundle push, and the Nostr
+    // broadcast sender. Wired in init: bundle DMs ride the existing DM
+    // path, and sent echoes land in the group conversation.
+    private val groupKeyManager =
+        com.bitchat.android.services.GroupKeyManager.getInstance(getApplication())
+    private val groupMessageSender =
+        com.bitchat.android.services.GroupMessageSender.getInstance(getApplication())
+
+    // Group names by group id, for the Chats list and the chat header.
+    // The key manager's record flow directly: a group that arrives by
+    // bundle DM shows its name as soon as the bundle is consumed.
+    // (Deliberately not derived with flow `map`: that import changes
+    // standalone kotlinc overload resolution for unrelated `.map { }`
+    // calls on unresolved types and produces a false "no parameter with
+    // name 'status'" error on the friend-request `.copy(status = ...)`
+    // lines. In a real build `List.map` wins there regardless.)
+    val groupRecords: StateFlow<Map<String, com.bitchat.android.model.GroupRecord>> =
+        groupKeyManager.groupRecordsFlow
+
     private val baseConversations = combine(
         state.unreadPrivateMessages,
         state.privateChats,
@@ -342,9 +361,10 @@ class ChatViewModel(
         conversationLiveIdentityState,
         com.bitchat.android.services.AppStateStore.unreadPrivateMessageCounts,
         _peerProfileNicknames,
-        _audioDurations
+        _audioDurations,
+        groupKeyManager.groupRecordsFlow
     ) { values ->
-        // The 7-flow typed combine overload does not resolve here (the
+        // The 8-flow typed combine overload does not resolve here (the
         // compiler picks the vararg overload), so unpack the values
         // explicitly. Order matches the flows above.
         @Suppress("UNCHECKED_CAST")
@@ -359,6 +379,8 @@ class ChatViewModel(
         val cachedNicknames = values[5] as Map<String, String>
         @Suppress("UNCHECKED_CAST")
         val audioDurations = values[6] as Map<String, Int>
+        @Suppress("UNCHECKED_CAST")
+        val groupRecords = values[7] as Map<String, com.bitchat.android.model.GroupRecord>
         val seenStore = seenMessageStore
         val connectedPeerByIdentity = buildMap {
             liveIdentity.connectedPeerIDs.forEach { peerID ->
@@ -381,7 +403,8 @@ class ChatViewModel(
                     seenStore.hasBeenReadLocally(message.id)
             },
             persistedUnreadCounts = unreadCounts,
-            audioDurations = audioDurations
+            audioDurations = audioDurations,
+            groupNames = groupRecords.mapValues { (_, record) -> record.groupName }
         ).map { summary ->
             val resolution = ContactDirectory.resolve(summary.conversationID)
             val resolvedNostrPubkey = summary.nostrPubkey
@@ -821,6 +844,29 @@ class ChatViewModel(
         verificationHandler.loadVerifiedFingerprints()
 
 
+        // Group chat (S1 spine): bundle DMs ride the existing DM path
+        // (mesh-first with Nostr fallback); a DROPPED route means the push
+        // did not leave this device. Sent echoes land in the group
+        // conversation, marked read because we wrote them.
+        groupKeyManager.dmSender =
+            com.bitchat.android.services.GroupKeyManager.DmSender { content, toPeerID, nickname, messageId ->
+                val router = com.bitchat.android.services.MessageRouter.getInstance(
+                    getApplication(),
+                    mesh
+                )
+                router.sendPrivate(content, toPeerID, nickname, messageId) !=
+                    com.bitchat.android.services.MessageRouter.RouteResult.DROPPED
+            }
+        groupMessageSender.deliverEcho = { groupId, echo ->
+            viewModelScope.launch {
+                messageManager.addPrivateMessageDurably(
+                    peerID = groupId,
+                    message = echo,
+                    forceRead = true
+                )
+            }
+        }
+
         // Ensure NostrTransport knows our mesh peer ID for embedded packets
         try {
             val nostrTransport = com.bitchat.android.nostr.NostrTransport.getInstance(getApplication())
@@ -890,6 +936,20 @@ class ChatViewModel(
         mesh.sendMessage("left $channel", emptyList(), null)
     }
     
+    // MARK: - Group Chat (S1 spine)
+
+    /**
+     * Creates a group with this device as owner and [inviteeNoiseKeyHexes]
+     * as members (instant-add, plan v15 §1.5: at least 2 invitees, each a
+     * contact). Returns the record, or null when validation fails. On
+     * success the new group's broadcast subscription opens immediately.
+     */
+    fun createGroup(name: String, inviteeNoiseKeyHexes: List<String>): com.bitchat.android.model.GroupRecord? {
+        val record = groupKeyManager.createGroup(name, inviteeNoiseKeyHexes) ?: return null
+        com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
+        return record
+    }
+
     // MARK: - Private Chat Management (delegated)
     
     suspend fun startPrivateChat(peerID: String) {
@@ -919,6 +979,11 @@ class ChatViewModel(
             )
         }
         if (success) {
+            // Opening a group re-sends any envelopes still queued in its
+            // durable outbox (exact persisted bytes, never re-encrypted).
+            if (com.bitchat.android.model.GroupChat.isGroupId(conversationID)) {
+                groupMessageSender.retryOutbox(conversationID)
+            }
             // Notify notification manager about current private chat
             setCurrentPrivateChatPeer(conversationID)
             // Clear notifications for this sender since user is now viewing the chat
@@ -1194,6 +1259,16 @@ class ChatViewModel(
                         showPrivateChatSheet(canonical)
                     }
                 }
+            }
+            // Group message: never through MessageRouter.sendPrivate().
+            // The group path encrypts once with the shared group key and
+            // posts one Nostr broadcast event (plan v15 §1.4).
+            if (com.bitchat.android.model.GroupChat.isGroupId(selectedPeer)) {
+                val groupId = selectedPeer
+                viewModelScope.launch {
+                    onAccepted(groupMessageSender.sendGroupMessage(groupId, content) != null)
+                }
+                return
             }
             // Send private message
             val recipientNickname = nicknameForPeer(selectedPeer)
