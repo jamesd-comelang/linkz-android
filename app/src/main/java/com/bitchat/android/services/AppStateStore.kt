@@ -3,6 +3,7 @@ package com.bitchat.android.services
 import android.content.Context
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.GroupChat
 import com.bitchat.android.nostr.FriendRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,6 +66,14 @@ object AppStateStore {
     private var privateConversationWritesSuspended = false
     private var privateConversationGeneration = 0L
 
+    /**
+     * Resolves a group conversation ID to its display name, or null when
+     * unknown. Set at process start from the group records: the Chats list
+     * and the stored conversation row must show the group name, never a
+     * member name. Tests may replace it.
+     */
+    var groupDisplayNameProvider: ((String) -> String?)? = null
+
     private val _nickname = MutableStateFlow("")
     val nickname: StateFlow<String> = _nickname.asStateFlow()
 
@@ -92,6 +101,9 @@ object AppStateStore {
     fun initializeConversationPersistence(context: Context) {
         val repository = ConversationRepository.getInstance(context.applicationContext)
         conversationRepository = repository
+        groupDisplayNameProvider = { groupId ->
+            GroupKeyManager.getInstance(context.applicationContext).getRecord(groupId)?.groupName
+        }
         repository.initialize(::restorePrivateConversations)
     }
 
@@ -102,6 +114,9 @@ object AppStateStore {
     fun reloadConversationPersistence(context: Context) {
         val repository = ConversationRepository.getInstance(context.applicationContext)
         conversationRepository = repository
+        groupDisplayNameProvider = { groupId ->
+            GroupKeyManager.getInstance(context.applicationContext).getRecord(groupId)?.groupName
+        }
         repository.reload(::restorePrivateConversations)
     }
 
@@ -392,7 +407,15 @@ object AppStateStore {
                 ?.let(ContactDirectory::canonicalConversationId)
                 ?.equals(conversationID, ignoreCase = true) == true
         val aliases = privateConversationAliases(peerID, conversationID)
-        val displayName = ContactDirectory.resolve(conversationID).displayName
+        // Group conversations store the group name, never a member name:
+        // otherwise the persisted display name would override the group
+        // name in the Chats list. Falls back to the DM chain below when
+        // the record is unknown.
+        val displayName = if (GroupChat.isGroupId(conversationID)) {
+            groupDisplayNameProvider?.invoke(conversationID)
+        } else {
+            null
+        } ?: ContactDirectory.resolve(conversationID).displayName
             ?: (existingMessages + msg)
                 .lastOrNull { candidate ->
                     candidate.sender.isNotBlank() &&

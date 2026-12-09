@@ -9,7 +9,9 @@ import android.util.Base64
 import android.util.Log
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.BitchatMessageType
+import com.bitchat.android.model.ConversationKind
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.GroupChat
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -150,6 +152,12 @@ class ConversationRepository internal constructor(
     ): Boolean = withContext(dispatcher) {
         upsertMessageLocked(conversationID, aliases, displayName, message, isRead)
     }
+
+    /** Stored kind of a conversation (DIRECT/GROUP), DIRECT when unknown. The column is authoritative. */
+    suspend fun conversationKindAndWait(conversationID: String): ConversationKind =
+        withContext(dispatcher) {
+            database.conversationKind(conversationID)
+        }
 
     private fun upsertMessageLocked(
         conversationID: String,
@@ -391,7 +399,7 @@ internal class ConversationDatabase(
         const val MAX_MEDIA_BYTES = 256L * 1024L * 1024L
 
         internal const val DEFAULT_DATABASE_NAME = "private_conversations.db"
-        internal const val DATABASE_VERSION = 4
+        internal const val DATABASE_VERSION = 5
         private const val PRUNE_INTERVAL = 64
         private const val PRUNE_BATCH_SIZE = 256
     }
@@ -434,6 +442,7 @@ internal class ConversationDatabase(
                 conversation_id TEXT COLLATE NOCASE PRIMARY KEY NOT NULL,
                 display_name TEXT,
                 display_name_ciphertext BLOB,
+                kind TEXT NOT NULL DEFAULT 'DIRECT',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -541,6 +550,19 @@ internal class ConversationDatabase(
                 }
             }
             version = 4
+        }
+        if (version == 4) {
+            // Stored conversation kind (plan Phase 1): group conversations
+            // must never be interpreted as DMs by older code paths. Existing
+            // rows default DIRECT; any `group_` row is backfilled to GROUP.
+            db.execSQL(
+                "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'DIRECT'"
+            )
+            db.execSQL(
+                "UPDATE conversations SET kind = 'GROUP' " +
+                    "WHERE substr(conversation_id, 1, 6) = 'group_'"
+            )
+            version = 5
         }
         check(version == newVersion) {
             "Missing conversation database migration from $version to $newVersion"
@@ -1297,6 +1319,7 @@ internal class ConversationDatabase(
                         encryptText(displayName, conversationDisplayNameAad(conversationID))
                     )
                 }
+                put("kind", kindForConversation(conversationID))
                 put("created_at", now)
                 put("updated_at", now)
             },
@@ -1320,11 +1343,41 @@ internal class ConversationDatabase(
                         encryptText(displayName, conversationDisplayNameAad(conversationID))
                     )
                 }
+                // Always (re)assert the kind: a row created before the
+                // migration, or by a path that did not know about groups,
+                // is corrected to GROUP on the next metadata touch.
+                put("kind", kindForConversation(conversationID))
                 put("updated_at", now)
             },
             "conversation_id = ? COLLATE NOCASE",
             arrayOf(conversationID)
         )
+    }
+
+    /**
+     * Stored kind of a conversation row (plan Phase 1). The column is
+     * authoritative — readers never infer DM vs group from the ID prefix —
+     * but the value is derived from the ID at write time, so every write
+     * path agrees and no caller can store a group row as DIRECT.
+     */
+    private fun kindForConversation(conversationID: String): String =
+        if (GroupChat.isGroupId(conversationID)) ConversationKind.GROUP.name
+        else ConversationKind.DIRECT.name
+
+    /** Stored kind of a conversation, DIRECT when the row is absent or the value is unknown. */
+    fun conversationKind(conversationID: String): ConversationKind {
+        return try {
+            readableDatabase.rawQuery(
+                "SELECT kind FROM conversations WHERE conversation_id = ? COLLATE NOCASE LIMIT 1",
+                arrayOf(conversationID)
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) return@use ConversationKind.DIRECT
+                runCatching { ConversationKind.valueOf(cursor.getString(0)) }
+                    .getOrDefault(ConversationKind.DIRECT)
+            }
+        } catch (_: Exception) {
+            ConversationKind.DIRECT
+        }
     }
 
     private fun resolveStoredConversationLocked(db: SQLiteDatabase, value: String): String {
