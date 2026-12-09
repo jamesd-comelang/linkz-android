@@ -4,14 +4,18 @@ import android.app.Application
 import android.content.Context
 import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
+import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.model.GROUP_BROADCAST_KIND
+import com.bitchat.android.model.GROUP_CONTROL_MARKER
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupControlEvent
 import com.bitchat.android.model.GroupLifecycle
 import com.bitchat.android.model.GroupMember
 import com.bitchat.android.model.GroupMemberStatus
 import com.bitchat.android.model.GroupRecord
+import com.bitchat.android.model.GroupRosterDelta
 import com.bitchat.android.model.GroupRole
 import com.bitchat.android.nostr.NostrEvent
 import org.junit.Assert.assertEquals
@@ -152,5 +156,64 @@ class GroupMessageSenderTest {
         // never re-encrypted.
         val retriedBytes = Base64.decode(posted[0].content, Base64.URL_SAFE or Base64.NO_WRAP)
         assertTrue(queuedBytes.contentEquals(retriedBytes))
+    }
+
+    // MARK: - S2: control-event post
+
+    private fun signedControlEvent(record: GroupRecord, keyVersion: Int = 1): GroupControlEvent {
+        val encryption = EncryptionService(application)
+        val event = GroupControlEvent(
+            action = GroupControlEvent.ACTION_ROSTER_DELTA,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = 2L,
+            controlSequence = 1L,
+            previousRosterHash = "prev",
+            resultingRosterHash = "next",
+            currentKeyVersion = keyVersion,
+            deltaJson = GroupChat.encodeRosterDelta(GroupRosterDelta(added = listOf(record.members[1])))
+        )
+        return event.withSignature { data -> encryption.signData(data) }!!
+    }
+
+    @Test
+    fun `postControlEvent posts a sealed control event to the group broadcast`() {
+        val record = buildGroup()
+        val event = signedControlEvent(record)
+
+        assertTrue(sender.postControlEvent(event))
+        assertEquals(1, posted.size)
+        assertEquals(GROUP_BROADCAST_KIND, posted[0].kind)
+        assertEquals(listOf(listOf("d", record.groupId)), posted[0].tags)
+        assertTrue(posted[0].isValidSignature())
+
+        // The sealed payload opens under the group key with the control
+        // marker, and the plaintext is the signed event JSON.
+        val wire = Base64.decode(posted[0].content, Base64.URL_SAFE or Base64.NO_WRAP)
+        val envelope = GroupChat.parseWireEnvelope(wire)!!
+        assertEquals(GROUP_CONTROL_MARKER, envelope.marker)
+        assertEquals(1, envelope.keyVersion)
+        val plaintext = GroupChat.openEnvelope(
+            envelope,
+            ByteArray(32) { 3 },
+            record.groupId,
+            record.ownerNoiseKeyHex
+        )!!
+        assertEquals(GroupChat.encodeControlEvent(event), String(plaintext, Charsets.UTF_8))
+        assertEquals(event, GroupChat.decodeControlEvent(String(plaintext, Charsets.UTF_8)))
+    }
+
+    @Test
+    fun `postControlEvent fails closed without the key version or on a failed post`() {
+        val record = buildGroup()
+        // No v9 key is stored: nothing is sealed or posted.
+        assertTrue(!sender.postControlEvent(signedControlEvent(record, keyVersion = 9)))
+        assertTrue(posted.isEmpty())
+
+        // A failed post returns false and posts nothing.
+        failPost = true
+        assertTrue(!sender.postControlEvent(signedControlEvent(record)))
+        assertTrue(posted.isEmpty())
     }
 }

@@ -7,8 +7,10 @@ import android.util.Log
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.model.GROUP_BROADCAST_KIND
+import com.bitchat.android.model.GROUP_CONTROL_MARKER
 import com.bitchat.android.model.GROUP_MESSAGE_MARKER
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupControlEvent
 import com.bitchat.android.model.GroupMessagePayload
 import com.bitchat.android.model.GroupOutboxEntry
 import com.bitchat.android.nostr.NostrEvent
@@ -80,6 +82,55 @@ class GroupMessageSender internal constructor(
     private fun post(event: NostrEvent) {
         postEvent?.invoke(event)
             ?: NostrRelayManager.getInstance(appContext as Application).sendEvent(event)
+    }
+
+    /**
+     * Posts one signed control event (a roster delta or a removal, plan
+     * §1.4) to the group broadcast as a kind-1001 event, sealed with the
+     * `GROUP_CONTROL_MARKER` under `event.currentKeyVersion`. A control
+     * event is one-shot — no outbox (control-event gap/heal is S4), so a
+     * failed post returns false and the transition is not re-published;
+     * members still learn the roster from the bundle+snapshot DM, and
+     * applying broadcast control events is S4.
+     *
+     * The sealed payload is the signed event JSON: the signature covers
+     * the control payload, so a receiver who decrypts it can verify the
+     * owner signature before trusting the delta.
+     */
+    fun postControlEvent(event: GroupControlEvent): Boolean {
+        val wire = try {
+            val eventJson = GroupChat.encodeControlEvent(event)
+            GroupChat.sealEnvelope(
+                marker = GROUP_CONTROL_MARKER,
+                keyBytes = keyManager.keyBytes(event.groupId, event.currentKeyVersion) ?: run {
+                    Log.w(TAG, "postControlEvent: no key v${event.currentKeyVersion} for ${event.groupId.take(16)}…")
+                    return false
+                },
+                nonce = GroupChat.freshNonce(),
+                groupId = event.groupId,
+                senderNoiseKeyHex = event.ownerIdentity,
+                keyVersion = event.currentKeyVersion,
+                plaintext = eventJson.toByteArray(Charsets.UTF_8)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "postControlEvent: seal failed: ${e.message}")
+            return false
+        } ?: run {
+            Log.w(TAG, "postControlEvent: seal returned null")
+            return false
+        }
+        val broadcast = buildBroadcastEvent(event.groupId, wire) ?: run {
+            Log.w(TAG, "postControlEvent: no Nostr identity; control event not posted")
+            return false
+        }
+        return try {
+            post(broadcast)
+            Log.d(TAG, "postControlEvent: ${event.action} rev ${event.rosterRevision} v${event.currentKeyVersion} posted")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "postControlEvent: post failed: ${e.message}")
+            false
+        }
     }
 
     /**
