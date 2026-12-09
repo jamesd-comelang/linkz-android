@@ -258,7 +258,13 @@ fun MessagesList(
      * (isPrivate = true) yet show the sender's name, WeChat-group style,
      * unlike 1:1 DMs which show no name.
      */
-    isGroup: Boolean = false
+    isGroup: Boolean = false,
+    /**
+     * Chat Info → "Display Members' Nicknames" for this group. Off hides
+     * the sender name above group messages; DMs and channels are
+     * unaffected (their names are already hidden, or not sender names).
+     */
+    showSenderNames: Boolean = true
 ) {
     val resolvedMentionPeerIdentities = mentionPeerIdentities
         ?: rememberMentionPeerIdentities(messages, conversationKey = conversationKey)
@@ -414,7 +420,7 @@ fun MessagesList(
                 currentUserNickname = currentUserNickname,
                 meshService = meshService,
                 mentionPeerIdentities = resolvedMentionPeerIdentities,
-                showSender = !isGrouped,
+                showSender = !isGrouped && showSenderNames,
                 isGroup = isGroup,
                 bubbles = bubbles.isBubbles,
                 spamVerdict = spamFlags[message.id],

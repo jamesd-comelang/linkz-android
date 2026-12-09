@@ -694,6 +694,47 @@ object AppStateStore {
         }
     }
 
+    /**
+     * Clears one conversation's local message history without deleting
+     * the conversation itself. Unlike [deletePrivateConversation] this
+     * keeps the conversation identity, the open chat (selected/sheet
+     * peer), and the display name: the reader stays in the chat looking
+     * at an empty transcript, and the Chats row returns on the next
+     * message. The group roster and keys are untouched — they live in
+     * GroupKeyManager, not here. Returns the cleared message ids so the
+     * caller can drop their read receipts.
+     */
+    fun clearPrivateConversationHistory(peerOrConversationID: String): Set<String> {
+        synchronized(this) {
+            val canonicalID = ContactDirectory.canonicalConversationId(peerOrConversationID)
+            val matchingKeys = _privateMessages.value.keys.filterTo(linkedSetOf()) { key ->
+                ContactDirectory.canonicalConversationId(key)
+                    .equals(canonicalID, ignoreCase = true)
+            }
+            val aliases = (matchingKeys + peerOrConversationID + canonicalID)
+                .flatMap { key ->
+                    runCatching {
+                        ContactDirectory.aliasesForConversation(key).toList()
+                    }.getOrDefault(listOf(key))
+                }
+                .toSet()
+            val messageIDs = matchingKeys
+                .flatMapTo(linkedSetOf()) { _privateMessages.value[it].orEmpty().map { it.id } }
+
+            // Queue the database deletion while holding the same lock used by addPrivateMessage.
+            // A genuinely new arrival is therefore queued after the delete and starts a fresh chat.
+            conversationRepository?.deleteConversationMessages(canonicalID, aliases)
+
+            val updated = _privateMessages.value.toMutableMap()
+            matchingKeys.forEach(updated::remove)
+            _privateMessages.value = updated
+            _readPrivateMessageIDs.value = _readPrivateMessageIDs.value - messageIDs
+            _unreadPrivateMessageCounts.value =
+                _unreadPrivateMessageCounts.value - matchingKeys - canonicalID
+            return messageIDs
+        }
+    }
+
     internal suspend fun deletePrivateConversationAndWait(
         peerOrConversationID: String
     ): DeletedPrivateConversation? {

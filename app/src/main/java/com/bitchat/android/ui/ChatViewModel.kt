@@ -1048,6 +1048,73 @@ class ChatViewModel(
     fun removeGroupMember(groupId: String, targetNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? =
         groupKeyManager.removeMember(groupId, targetNoiseKeyHex)
 
+    // MARK: - Group Chat Info (S8, plan v16 §S8)
+
+    // Which group the Chat Info screen is open for, if any. Held here
+    // (like privateChatSheetPeer) so the header "…" menu opens it from
+    // both hosts of the chat: the full-screen page and the bottom sheet
+    // over a channel timeline. LinkzShell renders the page while set;
+    // back just clears it and reveals the chat underneath.
+    private val _groupInfoGroupId = MutableStateFlow<String?>(null)
+    val groupInfoGroupId: StateFlow<String?> = _groupInfoGroupId.asStateFlow()
+
+    fun showGroupChatInfo(groupId: String) {
+        _groupInfoGroupId.value = ContactDirectory.canonicalConversationId(groupId)
+    }
+
+    fun hideGroupChatInfo() {
+        _groupInfoGroupId.value = null
+    }
+
+    // Groups marked "Save to Contacts" in Chat Info. No behaviour reads
+    // this yet — there is no saved-groups list — the value only persists.
+    val savedGroupIds: StateFlow<Set<String>> = conversationListPreferences.savedGroups
+
+    internal fun toggleGroupSaved(groupId: String) {
+        conversationListPreferences.toggleSaved(groupId)
+    }
+
+    // Groups where "Display Members' Nicknames" is off. PrivateChatContent
+    // reads this to hide sender names in the group transcript.
+    val nicknamesHiddenGroupIds: StateFlow<Set<String>> =
+        conversationListPreferences.nicknamesHiddenGroups
+
+    internal fun toggleGroupNicknamesHidden(groupId: String) {
+        conversationListPreferences.toggleNicknamesHidden(groupId)
+    }
+
+    /**
+     * Clears a group's local message history (Chat Info → Clear Chat
+     * History). Local only: the roster and keys are untouched, the chat
+     * stays open on an empty transcript, and the Chats row returns on
+     * the next message. Mute/pin/save/nicknames prefs are kept — this is
+     * a history wipe, not a conversation delete.
+     */
+    fun clearGroupChatHistory(groupId: String) {
+        val canonicalID = ContactDirectory.canonicalConversationId(groupId)
+        viewModelScope.launch {
+            val messageIDs = withContext(Dispatchers.IO) {
+                com.bitchat.android.services.AppStateStore
+                    .clearPrivateConversationHistory(canonicalID)
+            }
+            val unreadAliases = matchingUnreadAliases(
+                unreadConversationIDs = state.getUnreadPrivateMessagesValue(),
+                canonicalConversationID = canonicalID,
+                canonicalize = ContactDirectory::canonicalConversationId
+            )
+            state.setPrivateChats(
+                ContactDirectory.canonicalizePrivateChats(
+                    com.bitchat.android.services.AppStateStore.privateMessages.value
+                )
+            )
+            state.setUnreadPrivateMessages(
+                state.getUnreadPrivateMessagesValue() - unreadAliases
+            )
+            seenMessageStore.remove(messageIDs)
+            clearNotificationsForSender(canonicalID)
+        }
+    }
+
     // MARK: - Private Chat Management (delegated)
     
     suspend fun startPrivateChat(peerID: String) {

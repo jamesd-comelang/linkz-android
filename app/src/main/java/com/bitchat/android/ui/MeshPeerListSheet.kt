@@ -1722,6 +1722,9 @@ fun PrivateChatContent(
     // the title, never a member name.
     val isGroup = com.bitchat.android.model.GroupChat.isGroupId(peerID)
     val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
+    // Chat Info → "Display Members' Nicknames": off hides sender names
+    // in the group transcript (S8).
+    val nicknamesHiddenGroups by viewModel.nicknamesHiddenGroupIds.collectAsStateWithLifecycle()
 
     val contactResolution = remember(peerID, connectedPeers, favoritePeers) {
         ContactDirectory.resolve(peerID)
@@ -1812,9 +1815,6 @@ fun PrivateChatContent(
                 var menuMessage by remember {
                     mutableStateOf<com.bitchat.android.model.BitchatMessage?>(null)
                 }
-                // Group member list (S2): add/remove live behind the
-                // header "..." menu for groups.
-                var showGroupMembers by remember { mutableStateOf(false) }
                 Column(
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -1833,6 +1833,7 @@ fun PrivateChatContent(
                         modifier = Modifier.weight(1f),
                         conversationKey = if (isGroup) "group:$peerID" else "dm:$peerID",
                         isGroup = isGroup,
+                        showSenderNames = !isGroup || peerID.lowercase() !in nicknamesHiddenGroups,
                         peerPhoto = peerPhotos[conversationID] ?: peerPhotos[peerID],
                         ownPhoto = viewModel.loadAvatarBitmap(),
                         forceScrollToBottom = forceScrollToBottom,
@@ -1907,13 +1908,14 @@ fun PrivateChatContent(
                 // state stays visible in the verification sheet itself.
                 val dismiss = LocalSheetDismiss.current
                 val headerMenuItems = buildList {
-                    // Groups: member list with owner add/remove (S2).
-                    // Non-owners see the same list read-only.
+                    // Groups: Chat Info screen (S8). Member add/remove
+                    // moved into its member strip; non-owners see the
+                    // same screen without the +/− boxes.
                     if (isGroup) {
                         add(
                             ConversationHeaderMenuItem(
-                                label = "Members",
-                                onClick = { showGroupMembers = true }
+                                label = "Chat Info",
+                                onClick = { viewModel.showGroupChatInfo(peerID) }
                             )
                         )
                     }
@@ -1963,171 +1965,5 @@ fun PrivateChatContent(
                         onDismiss = { menuMessage = null }
                     )
                 }
-                if (showGroupMembers) {
-                    GroupMembersDialog(
-                        groupId = peerID,
-                        viewModel = viewModel,
-                        onDismiss = { showGroupMembers = false }
-                    )
-                }
             }
-}
-
-/**
- * Group member list (S2): the roster with names and roles, removed
- * members greyed out as tombstones. The owner gets an Add section (their
- * contacts only, instant-add) and a Remove button per non-owner member,
- * behind a confirm dialog. Non-owners see the same list read-only.
- * System messages for join/remove are not in S2 scope — the owner sees
- * the change here, and the removed member's group disappears.
- */
-@Composable
-private fun GroupMembersDialog(
-    groupId: String,
-    viewModel: ChatViewModel,
-    onDismiss: () -> Unit
-) {
-    val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
-    val peerNicknames by viewModel.peerNicknames.collectAsStateWithLifecycle()
-    val ownNickname by viewModel.nickname.collectAsStateWithLifecycle()
-    val record = groupRecords[groupId]
-    val members = record?.members.orEmpty()
-    val isOwner = viewModel.isGroupOwner(groupId)
-    // Recompute the addable contacts after every roster change.
-    val candidates = remember(record?.rosterRevision) {
-        viewModel.groupAddCandidates(groupId)
-    }
-    var confirmRemove by remember {
-        mutableStateOf<com.bitchat.android.model.GroupMember?>(null)
-    }
-    var addFailed by remember { mutableStateOf(false) }
-
-    fun displayName(member: com.bitchat.android.model.GroupMember): String {
-        if (member.role == com.bitchat.android.model.GroupRole.OWNER && isOwner) {
-            return ownNickname.takeIf { it.isNotBlank() } ?: member.noiseKeyHex.take(8)
-        }
-        val favoriteName = try {
-            FavoritesPersistenceService.shared.getFavoriteStatus(member.noiseKeyHex)
-                ?.peerNickname?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
-        } catch (_: Exception) {
-            null
-        }
-        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
-        return favoriteName
-            ?: peerId?.let { peerNicknames[it] }
-            ?: member.noiseKeyHex.take(8)
-    }
-
-    if (confirmRemove != null) {
-        val target = confirmRemove!!
-        AlertDialog(
-            onDismissRequest = { confirmRemove = null },
-            title = { Text("Remove ${displayName(target)}?") },
-            text = { Text("They will stop receiving group messages and the group will disappear from their app.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.removeGroupMember(groupId, target.noiseKeyHex)
-                        confirmRemove = null
-                    }
-                ) {
-                    Text("Remove", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmRemove = null }) { Text("Cancel") }
-            }
-        )
-        return
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Members (${members.size})") },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    items(members, key = { it.noiseKeyHex }) { member ->
-                        val removed = member.status != com.bitchat.android.model.GroupMemberStatus.ACTIVE
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = displayName(member),
-                                    color = if (removed) MaterialTheme.colorScheme.onSurfaceVariant
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                                val roleLabel = when {
-                                    removed -> "Removed"
-                                    member.role == com.bitchat.android.model.GroupRole.OWNER -> "Owner"
-                                    else -> null
-                                }
-                                if (roleLabel != null) {
-                                    Text(
-                                        text = roleLabel,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            if (isOwner && !removed &&
-                                member.role != com.bitchat.android.model.GroupRole.OWNER
-                            ) {
-                                TextButton(onClick = { confirmRemove = member }) {
-                                    Text("Remove", color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                        }
-                    }
-                }
-                if (isOwner) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "Add members",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    if (candidates.isEmpty()) {
-                        Text(
-                            text = "No contacts to add.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        candidates.forEach { candidate ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = candidate.displayName,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(
-                                    onClick = {
-                                        val added = viewModel.addGroupMember(
-                                            groupId,
-                                            candidate.noiseKeyHex
-                                        )
-                                        addFailed = added == null
-                                    }
-                                ) { Text("Add") }
-                            }
-                        }
-                    }
-                    if (addFailed) {
-                        Text(
-                            text = "Couldn't add — try again.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        }
-    )
 }

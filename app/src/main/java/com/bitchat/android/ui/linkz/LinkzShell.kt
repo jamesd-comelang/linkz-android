@@ -115,6 +115,7 @@ private sealed interface LinkzPage {
     data object DebugLogs : LinkzPage
     data object Settings : LinkzPage
     data object NewGroup : LinkzPage
+    data class GroupInfo(val groupId: String) : LinkzPage
 }
 
 @Composable
@@ -123,6 +124,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
     val currentChannel by viewModel.currentChannel.collectAsStateWithLifecycle()
     val selectedLocationChannel by viewModel.selectedLocationChannel.collectAsStateWithLifecycle()
     val privateChatSheetPeer by viewModel.privateChatSheetPeer.collectAsStateWithLifecycle()
+    val groupInfoGroupId by viewModel.groupInfoGroupId.collectAsStateWithLifecycle()
     val selectedPrivateChatPeer by viewModel.selectedPrivateChatPeer.collectAsStateWithLifecycle()
     val showMeshPeerList by viewModel.showMeshPeerList.collectAsStateWithLifecycle()
     val showVerificationSheet by viewModel.showVerificationSheet.collectAsStateWithLifecycle()
@@ -167,6 +169,10 @@ fun LinkzShell(viewModel: ChatViewModel) {
     // right. A DM opened from home is a page too — the bottom-sheet DM
     // only survives when it opens over a channel timeline.
     val page: LinkzPage = when {
+        // Group Chat Info sits above the chat it was opened from, in
+        // either host: back reveals the full-screen chat, or the
+        // timeline with the chat sheet still open under it.
+        groupInfoGroupId != null -> LinkzPage.GroupInfo(groupInfoGroupId!!)
         privateChatSheetPeer != null && !inTimeline ->
             LinkzPage.Dm(privateChatSheetPeer!!)
         inTimeline -> LinkzPage.Timeline
@@ -220,6 +226,14 @@ fun LinkzShell(viewModel: ChatViewModel) {
                     viewModel = viewModel,
                     onDismiss = dismissDm,
                     isFullScreen = true
+                )
+            }
+            is LinkzPage.GroupInfo -> {
+                BackHandler { viewModel.hideGroupChatInfo() }
+                LinkzGroupChatInfoScreen(
+                    groupId = currentPage.groupId,
+                    viewModel = viewModel,
+                    onBack = { viewModel.hideGroupChatInfo() }
                 )
             }
             LinkzPage.Profile -> {

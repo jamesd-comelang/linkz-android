@@ -252,6 +252,34 @@ class ConversationRepository internal constructor(
         }
     }
 
+    /**
+     * Deletes only the messages of a conversation, keeping its identity
+     * row: "Clear Chat History" for a group must not delete the group
+     * itself (roster and keys live in GroupKeyManager, untouched here)
+     * and must not close the open chat. The Chats row reappears on the
+     * next message, as for any message-less group today.
+     */
+    fun deleteConversationMessages(conversationID: String, aliases: Set<String>) {
+        scope.launch {
+            deleteConversationMessagesLocked(conversationID, aliases)
+        }
+    }
+
+    private fun deleteConversationMessagesLocked(
+        conversationID: String,
+        aliases: Set<String>
+    ): Boolean = try {
+        deleteStoredMedia(database.deleteMessagesForConversation(conversationID, aliases))
+        _storeState.value = ConversationStoreState.Ready
+        true
+    } catch (error: Exception) {
+        Log.e(TAG, "Unable to delete conversation messages", error)
+        _storeState.value = ConversationStoreState.Error(
+            error.message ?: "Unable to delete conversation messages"
+        )
+        false
+    }
+
     suspend fun deleteConversationAndWait(
         conversationID: String,
         aliases: Set<String>
@@ -1031,6 +1059,50 @@ internal class ConversationDatabase(
             ids.filter { it.isNotBlank() }.forEach { id ->
                 delete(
                     "conversations",
+                    "conversation_id = ? COLLATE NOCASE",
+                    arrayOf(id)
+                )
+            }
+            pruneDeletedMessageIDsLocked(this)
+            unreferencedAttachmentPathsLocked(this, attachmentCandidates)
+        }
+
+    /**
+     * Deletes a conversation's messages but keeps its `conversations`
+     * row, unlike [deleteConversation]: the identity (display name,
+     * aliases) survives so the next message restores the same row.
+     * Returns unreferenced attachment paths for cleanup, as
+     * [deleteConversation] does.
+     */
+    fun deleteMessagesForConversation(
+        conversationID: String,
+        aliases: Set<String>
+    ): Set<String> =
+        writableDatabase.inTransaction {
+            val ids = linkedSetOf<String>()
+            (aliases + conversationID).forEach { value ->
+                ids.add(resolveStoredConversationLocked(this, value))
+                ids.add(value)
+            }
+            ids.filter { it.isNotBlank() }.forEach { id ->
+                execSQL(
+                    """
+                    INSERT OR REPLACE INTO deleted_private_messages(message_id, deleted_at)
+                    SELECT message_id, ? FROM private_messages
+                    WHERE conversation_id = ? COLLATE NOCASE
+                    """.trimIndent(),
+                    arrayOf<Any>(System.currentTimeMillis(), id)
+                )
+            }
+            val messageIDs = ids
+                .filter(String::isNotBlank)
+                .flatMapTo(linkedSetOf()) { id ->
+                    queryMessageIDsLocked(this, id)
+                }
+            val attachmentCandidates = attachmentCandidatesLocked(this, messageIDs)
+            ids.filter { it.isNotBlank() }.forEach { id ->
+                delete(
+                    "private_messages",
                     "conversation_id = ? COLLATE NOCASE",
                     arrayOf(id)
                 )

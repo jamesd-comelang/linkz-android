@@ -35,6 +35,17 @@ internal class ConversationListPreferences private constructor(
         private const val PINNED_KEY = "conversation_pinned_v1"
         private const val MUTED_KEY = "conversation_muted_v1"
         private const val DRAFTS_KEY = "conversation_drafts_v1"
+        // Group Chat Info rows with no behaviour behind them yet: "Save to
+        // Contacts" has no saved-groups list to land in, and "Display
+        // Members' Nicknames" is read by the group transcript (off hides
+        // sender names). Both persist here, in the same encrypted store as
+        // pin/mute, so a later slice can give Save to Contacts a home
+        // without migrating values. Mute and Pin are NOT duplicated here:
+        // they already live in this store and the Chats list, the unread
+        // badge, and notification suppression all read them, groups included.
+        private const val GROUP_SAVED_KEY = "conversation_group_saved_v1"
+        private const val GROUP_NICKNAMES_HIDDEN_KEY =
+            "conversation_group_nicknames_hidden_v1"
         private const val MAX_DRAFT_CHARS = 8_000
         private const val MAX_DRAFTS = 50
         private const val MAX_DRAFT_CHARS_TOTAL = 128_000
@@ -56,6 +67,16 @@ internal class ConversationListPreferences private constructor(
     val muted: StateFlow<Set<String>> = _muted.asStateFlow()
     private val _drafts = MutableStateFlow(loadDrafts())
     val drafts: StateFlow<Map<String, String>> = _drafts.asStateFlow()
+    // Groups the user marked "Save to Contacts" in Chat Info. No
+    // behaviour reads this set yet — see the key comment above.
+    private val _savedGroups = MutableStateFlow(loadSet(GROUP_SAVED_KEY))
+    val savedGroups: StateFlow<Set<String>> = _savedGroups.asStateFlow()
+    // Groups where "Display Members' Nicknames" is off. The group
+    // transcript hides sender names for these; shown by default.
+    private val _nicknamesHiddenGroups =
+        MutableStateFlow(loadSet(GROUP_NICKNAMES_HIDDEN_KEY))
+    val nicknamesHiddenGroups: StateFlow<Set<String>> =
+        _nicknamesHiddenGroups.asStateFlow()
 
     fun togglePinned(conversationID: String) {
         _pinned.value = _pinned.value.toggle(normalize(conversationID))
@@ -72,6 +93,23 @@ internal class ConversationListPreferences private constructor(
 
     fun isPinned(conversationID: String): Boolean =
         normalize(conversationID) in _pinned.value
+
+    fun toggleSaved(conversationID: String) {
+        _savedGroups.value = _savedGroups.value.toggle(normalize(conversationID))
+        saveSet(GROUP_SAVED_KEY, _savedGroups.value)
+    }
+
+    fun isSaved(conversationID: String): Boolean =
+        normalize(conversationID) in _savedGroups.value
+
+    fun toggleNicknamesHidden(conversationID: String) {
+        _nicknamesHiddenGroups.value =
+            _nicknamesHiddenGroups.value.toggle(normalize(conversationID))
+        saveSet(GROUP_NICKNAMES_HIDDEN_KEY, _nicknamesHiddenGroups.value)
+    }
+
+    fun areNicknamesHidden(conversationID: String): Boolean =
+        normalize(conversationID) in _nicknamesHiddenGroups.value
 
     fun draftFor(conversationID: String): String? =
         _drafts.value[normalize(conversationID)]
@@ -93,8 +131,12 @@ internal class ConversationListPreferences private constructor(
         _pinned.value = _pinned.value - key
         _muted.value = _muted.value - key
         _drafts.value = _drafts.value - key
+        _savedGroups.value = _savedGroups.value - key
+        _nicknamesHiddenGroups.value = _nicknamesHiddenGroups.value - key
         saveSet(PINNED_KEY, _pinned.value)
         saveSet(MUTED_KEY, _muted.value)
+        saveSet(GROUP_SAVED_KEY, _savedGroups.value)
+        saveSet(GROUP_NICKNAMES_HIDDEN_KEY, _nicknamesHiddenGroups.value)
         saveDrafts(_drafts.value)
     }
 
@@ -105,6 +147,9 @@ internal class ConversationListPreferences private constructor(
     fun canonicalizeAliases() {
         val canonicalPinned = _pinned.value.mapTo(linkedSetOf(), ::normalize)
         val canonicalMuted = _muted.value.mapTo(linkedSetOf(), ::normalize)
+        val canonicalSavedGroups = _savedGroups.value.mapTo(linkedSetOf(), ::normalize)
+        val canonicalNicknamesHidden =
+            _nicknamesHiddenGroups.value.mapTo(linkedSetOf(), ::normalize)
         val canonicalDrafts = linkedMapOf<String, String>()
         _drafts.value.forEach { (conversationID, draft) ->
             canonicalDrafts[normalize(conversationID)] = draft
@@ -118,6 +163,14 @@ internal class ConversationListPreferences private constructor(
             _muted.value = canonicalMuted
             saveSet(MUTED_KEY, canonicalMuted)
         }
+        if (canonicalSavedGroups != _savedGroups.value) {
+            _savedGroups.value = canonicalSavedGroups
+            saveSet(GROUP_SAVED_KEY, canonicalSavedGroups)
+        }
+        if (canonicalNicknamesHidden != _nicknamesHiddenGroups.value) {
+            _nicknamesHiddenGroups.value = canonicalNicknamesHidden
+            saveSet(GROUP_NICKNAMES_HIDDEN_KEY, canonicalNicknamesHidden)
+        }
         if (canonicalDrafts != _drafts.value) {
             val bounded = boundDrafts(canonicalDrafts)
             _drafts.value = bounded
@@ -129,13 +182,17 @@ internal class ConversationListPreferences private constructor(
         _pinned.value = emptySet()
         _muted.value = emptySet()
         _drafts.value = emptyMap()
+        _savedGroups.value = emptySet()
+        _nicknamesHiddenGroups.value = emptySet()
     }
 
     fun clearAll(): Boolean {
         val cleared = stateManager.clearSecureValuesSynchronously(
             PINNED_KEY,
             MUTED_KEY,
-            DRAFTS_KEY
+            DRAFTS_KEY,
+            GROUP_SAVED_KEY,
+            GROUP_NICKNAMES_HIDDEN_KEY
         )
         clearInMemory()
         return cleared

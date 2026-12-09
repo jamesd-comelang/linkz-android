@@ -73,6 +73,52 @@ class ConversationListPreferencesTest {
     }
 
     @Test
+    fun `group saved and nicknames hidden persist while conversation removal clears both`() {
+        val first = preferences()
+        first.toggleSaved("group_abc")
+        first.toggleNicknamesHidden("GROUP_ABC")
+
+        val restored = preferences()
+        assertTrue(restored.isSaved("group_abc"))
+        assertTrue(restored.areNicknamesHidden("group_abc"))
+
+        restored.removeConversation("GROUP_abc")
+        val afterDelete = preferences()
+        assertFalse(afterDelete.isSaved("group_abc"))
+        assertFalse(afterDelete.areNicknamesHidden("group_abc"))
+    }
+
+    @Test
+    fun `group saved and nicknames hidden survive panic clear check`() {
+        val preferences = preferences()
+        preferences.toggleSaved("group_abc")
+        preferences.toggleNicknamesHidden("group_def")
+        preferences.clearAll()
+
+        val afterPanic = preferences()
+        assertTrue(afterPanic.savedGroups.value.isEmpty())
+        assertTrue(afterPanic.nicknamesHiddenGroups.value.isEmpty())
+    }
+
+    @Test
+    fun `identity canonicalization rekeys group saved and nicknames hidden state`() {
+        val beforeIdentityResolution = preferences(canonicalize = { it })
+        beforeIdentityResolution.toggleSaved("group_abc")
+        beforeIdentityResolution.toggleNicknamesHidden("group_abc")
+
+        val afterIdentityResolution = preferences(
+            canonicalize = { value ->
+                if (value.equals("group_abc", ignoreCase = true)) "GROUP_XYZ" else value
+            }
+        )
+        afterIdentityResolution.canonicalizeAliases()
+
+        assertEquals(setOf("group_xyz"), afterIdentityResolution.savedGroups.value)
+        assertEquals(setOf("group_xyz"), afterIdentityResolution.nicknamesHiddenGroups.value)
+        assertFalse(afterIdentityResolution.isSaved("group_abc"))
+    }
+
+    @Test
     fun `identity canonicalization preserves pin mute and draft state`() {
         val peerID = "1122334455667788"
         val contactID = "contact_alice"
