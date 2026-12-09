@@ -814,12 +814,14 @@ class GroupReplayTracker {
         messageId: String
     ): Boolean {
         if (messageId.isBlank()) return false
-        if (!seenMessageIds.add(messageId)) return false
+        val k = key(senderNoiseKeyHex, keyVersion)
+        // Message IDs are scoped per (sender, key version): two senders may
+        // legitimately use the same message ID.
+        if (!seenMessageIds.add("$k|$messageId")) return false
         if (seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
             val eldest = seenMessageIds.iterator().next()
             seenMessageIds.remove(eldest)
         }
-        val k = key(senderNoiseKeyHex, keyVersion)
         val highest = highestByKey[k]
         if (highest == null) {
             highestByKey[k] = sequenceNumber
@@ -847,11 +849,21 @@ class GroupReplayTracker {
     /** Highest sequence seen per (sender, keyVersion), for persistence. */
     fun highestSequences(): Map<String, Long> = highestByKey.toMap()
 
-    /** Restore highest sequences persisted by an earlier process lifetime. */
+    /**
+     * Restore highest sequences persisted by an earlier process lifetime.
+     * Fail closed: only the highest survives a restart, so every sequence at
+     * or below it in the window is treated as already seen. Otherwise a
+     * replayed late message would be accepted as new.
+     */
     fun restoreHighestSequences(restored: Map<String, Long>) {
         for ((k, highest) in restored) {
             val current = highestByKey[k]
-            if (current == null || highest > current) highestByKey[k] = highest
+            if (current == null || highest > current) {
+                highestByKey[k] = highest
+                val seen = seenSequencesByKey.getOrPut(k) { mutableSetOf() }
+                val floor = maxOf(1L, highest - WINDOW_SIZE + 1)
+                for (seq in floor..highest) seen.add(seq)
+            }
         }
     }
 }
