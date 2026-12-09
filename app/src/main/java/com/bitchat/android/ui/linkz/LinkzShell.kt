@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,8 +69,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import com.bitchat.android.BuildConfig
-import com.bitchat.android.favorites.FavoritesPersistenceService
-import com.bitchat.android.services.ContactIdentityResolver
 import com.bitchat.android.geohash.ChannelID
 import com.bitchat.android.ui.AboutSheet
 import com.bitchat.android.ui.ChatScreen
@@ -117,6 +114,7 @@ private sealed interface LinkzPage {
     data object NewFriends : LinkzPage
     data object DebugLogs : LinkzPage
     data object Settings : LinkzPage
+    data object NewGroup : LinkzPage
 }
 
 @Composable
@@ -136,6 +134,8 @@ fun LinkzShell(viewModel: ChatViewModel) {
     val peerNicknames by viewModel.peerNicknames.collectAsStateWithLifecycle()
     val favoritePeers by viewModel.favoritePeers.collectAsStateWithLifecycle()
     val peerFingerprints by viewModel.peerFingerprints.collectAsStateWithLifecycle()
+    // Cached profile nicknames of peers (background profile sync).
+    val peerProfileNicknames by viewModel.peerProfileNicknames.collectAsStateWithLifecycle()
     val joinedChannels by viewModel.joinedChannels.collectAsStateWithLifecycle()
     val unreadChannelMessages by viewModel.unreadChannelMessages.collectAsStateWithLifecycle()
     val remarksTick by viewModel.remarksTick.collectAsStateWithLifecycle()
@@ -153,6 +153,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
     var showInviteCode by remember { mutableStateOf(false) }
     var showNewFriends by remember { mutableStateOf(false) }
     var showDebugLogs by remember { mutableStateOf(false) }
+    var showNewGroup by remember { mutableStateOf(false) }
 
     val inTimeline = currentChannel != null ||
         selectedLocationChannel is ChannelID.Location ||
@@ -174,6 +175,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
         showNewFriends -> LinkzPage.NewFriends
         showDebugLogs -> LinkzPage.DebugLogs
         showSettings -> LinkzPage.Settings
+        showNewGroup -> LinkzPage.NewGroup
         else -> LinkzPage.Home
     }
 
@@ -266,6 +268,35 @@ fun LinkzShell(viewModel: ChatViewModel) {
                     }
                 )
             }
+            LinkzPage.NewGroup -> {
+                BackHandler { showNewGroup = false }
+                // Same people list as the Chats tab, starred flags
+                // included so the create screen can show Starred
+                // Friends first.
+                val groupPeople = rememberLinkzPeople(
+                    viewModel = viewModel,
+                    connectedPeers = connectedPeers,
+                    peerNicknames = peerNicknames,
+                    peerFingerprints = peerFingerprints,
+                    conversations = conversations,
+                    remarksTick = remarksTick,
+                    peerProfileNicknames = peerProfileNicknames,
+                    favoritePeers = favoritePeers
+                )
+                val groupPhotos by viewModel.peerPhotos.collectAsStateWithLifecycle()
+                LinkzGroupCreateScreen(
+                    contacts = groupPeople,
+                    peerPhotos = groupPhotos,
+                    onBack = { showNewGroup = false },
+                    onDone = { noiseHexes, defaultName ->
+                        val record = viewModel.createGroup(defaultName, noiseHexes)
+                        if (record != null) {
+                            showNewGroup = false
+                            viewModel.showPrivateChatSheet(record.groupId)
+                        }
+                    }
+                )
+            }
             LinkzPage.Home -> {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
@@ -290,6 +321,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
                             connectedPeers = connectedPeers,
                             peerNicknames = peerNicknames,
                             peerFingerprints = peerFingerprints,
+                            favoritePeers = favoritePeers,
                             joinedChannels = joinedChannels,
                             isConnected = isConnected,
                             remarksTick = remarksTick,
@@ -297,7 +329,8 @@ fun LinkzShell(viewModel: ChatViewModel) {
                             totalUnread = totalUnread,
                             onOpenMeshTimeline = { showMeshTimeline = true },
                             onShowInviteCode = { showInviteCode = true },
-                            onShowNewFriends = { showNewFriends = true }
+                            onShowNewFriends = { showNewFriends = true },
+                            onShowNewGroup = { showNewGroup = true }
                         )
                         LinkzTab.CONTACTS -> LinkzContactsTab(
                             viewModel = viewModel,
@@ -459,6 +492,68 @@ private fun LinkzSearchField(
     )
 }
 
+/**
+ * The shared people list: nearby peers plus past conversations, deduped,
+ * blocked peers left out, starred flags from [favoritePeers]. Used by the
+ * Chats tab (New Chat picker, Add by ID) and the group create screen.
+ */
+@Composable
+private fun rememberLinkzPeople(
+    viewModel: ChatViewModel,
+    connectedPeers: List<String>,
+    peerNicknames: Map<String, String>,
+    peerFingerprints: Map<String, String>,
+    conversations: List<com.bitchat.android.ui.ConversationSummary>,
+    remarksTick: Int,
+    peerProfileNicknames: Map<String, String>,
+    favoritePeers: Set<String>
+): List<LinkzContact> {
+    return remember(
+        connectedPeers, peerNicknames, peerFingerprints,
+        conversations, remarksTick, peerProfileNicknames, favoritePeers
+    ) {
+        val fromPeers = connectedPeers
+            .filter { !viewModel.isPeerBlocked(it) }
+            .map { peerID ->
+                val fingerprint = peerFingerprints[peerID]
+                val remark = viewModel.getRemark(peerID)
+                LinkzContact(
+                    id = peerID,
+                    displayName = remark ?: peerNicknames[peerID]
+                        ?: peerProfileNicknames[peerID] ?: peerID.take(12),
+                    isFavorite = fingerprint != null && favoritePeers.contains(fingerprint),
+                    isConnected = true,
+                    fingerprint = fingerprint,
+                    remark = remark,
+                    nickname = if (remark != null) {
+                        peerNicknames[peerID] ?: peerProfileNicknames[peerID]
+                    } else null
+                )
+            }
+        val fromConversations = conversations.map { summary ->
+            val peerID = summary.connectedPeerID ?: summary.conversationID
+            val fingerprint = summary.connectedPeerID?.let { peerFingerprints[it] }
+                ?: peerFingerprints[summary.conversationID]
+            val remark = viewModel.getRemark(peerID)
+            LinkzContact(
+                id = summary.conversationID,
+                displayName = remark ?: summary.displayName,
+                isFavorite = fingerprint != null && favoritePeers.contains(fingerprint) ||
+                    favoritePeers.contains(summary.conversationID),
+                isConnected = summary.isConnected,
+                isBlocked = viewModel.isPeerBlocked(peerID),
+                fingerprint = fingerprint,
+                peerID = peerID,
+                conversationID = summary.conversationID,
+                remark = remark,
+                nickname = if (remark != null) summary.displayName else null
+            )
+        }
+        dedupeLinkzContacts(fromPeers + fromConversations)
+            .filter { !it.isBlocked }
+    }
+}
+
 @Composable
 private fun LinkzChatsTab(
     viewModel: ChatViewModel,
@@ -466,6 +561,7 @@ private fun LinkzChatsTab(
     connectedPeers: List<String>,
     peerNicknames: Map<String, String>,
     peerFingerprints: Map<String, String>,
+    favoritePeers: Set<String>,
     joinedChannels: Set<String>,
     isConnected: Boolean,
     remarksTick: Int,
@@ -473,7 +569,8 @@ private fun LinkzChatsTab(
     totalUnread: Int,
     onOpenMeshTimeline: () -> Unit,
     onShowInviteCode: () -> Unit,
-    onShowNewFriends: () -> Unit
+    onShowNewFriends: () -> Unit,
+    onShowNewGroup: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
@@ -481,9 +578,6 @@ private fun LinkzChatsTab(
     var showJoinChannelDialog by remember { mutableStateOf(false) }
     var joinChannelName by remember { mutableStateOf("") }
     var showNewChatPicker by remember { mutableStateOf(false) }
-    var showNewGroupDialog by remember { mutableStateOf(false) }
-    var newGroupName by remember { mutableStateOf("") }
-    var selectedGroupMembers by remember { mutableStateOf(setOf<String>()) }
     var showAddContactsSheet by remember { mutableStateOf(false) }
     var showAddByIdDialog by remember { mutableStateOf(false) }
     var addByIdInput by remember { mutableStateOf("") }
@@ -494,45 +588,18 @@ private fun LinkzChatsTab(
     // Cached profile nicknames of peers (background profile sync).
     val peerProfileNicknames by viewModel.peerProfileNicknames.collectAsStateWithLifecycle()
     // Same people list as the Contacts tab: nearby peers plus past
-    // conversations, deduped, blocked peers left out. Powers both the
-    // New Chat picker and Add by ID matching.
-    val people = remember(
-        connectedPeers, peerNicknames, peerFingerprints,
-        conversations, remarksTick, peerProfileNicknames
-    ) {
-        val fromPeers = connectedPeers
-            .filter { !viewModel.isPeerBlocked(it) }
-            .map { peerID ->
-                val remark = viewModel.getRemark(peerID)
-                LinkzContact(
-                    id = peerID,
-                    displayName = remark ?: peerNicknames[peerID]
-                        ?: peerProfileNicknames[peerID] ?: peerID.take(12),
-                    isConnected = true,
-                    fingerprint = peerFingerprints[peerID],
-                    remark = remark,
-                    nickname = if (remark != null) {
-                        peerNicknames[peerID] ?: peerProfileNicknames[peerID]
-                    } else null
-                )
-            }
-        val fromConversations = conversations.map { summary ->
-            val peerID = summary.connectedPeerID ?: summary.conversationID
-            val remark = viewModel.getRemark(peerID)
-            LinkzContact(
-                id = summary.conversationID,
-                displayName = remark ?: summary.displayName,
-                isConnected = summary.isConnected,
-                isBlocked = viewModel.isPeerBlocked(peerID),
-                peerID = peerID,
-                conversationID = summary.conversationID,
-                remark = remark,
-                nickname = if (remark != null) summary.displayName else null
-            )
-        }
-        dedupeLinkzContacts(fromPeers + fromConversations)
-            .filter { !it.isBlocked }
-    }
+    // conversations, deduped, blocked peers left out. Powers the New
+    // Chat picker and Add by ID matching.
+    val people = rememberLinkzPeople(
+        viewModel = viewModel,
+        connectedPeers = connectedPeers,
+        peerNicknames = peerNicknames,
+        peerFingerprints = peerFingerprints,
+        conversations = conversations,
+        remarksTick = remarksTick,
+        peerProfileNicknames = peerProfileNicknames,
+        favoritePeers = favoritePeers
+    )
     // remarksTick is a recomposition trigger: when a remark changes,
     // this tab re-reads viewModel.getRemark for every row below.
     @Suppress("UNUSED_VARIABLE")
@@ -604,9 +671,7 @@ private fun LinkzChatsTab(
                 },
                 onClick = {
                     showAddMenu = false
-                    newGroupName = ""
-                    selectedGroupMembers = emptySet()
-                    showNewGroupDialog = true
+                    onShowNewGroup()
                 }
             )
             HorizontalDivider(color = Color.White.copy(alpha = 0.2f))
@@ -748,130 +813,6 @@ private fun LinkzChatsTab(
                 confirmButton = {},
                 dismissButton = {
                     TextButton(onClick = { showNewChatPicker = false }) {
-                        Text(text = "Cancel")
-                    }
-                }
-            )
-        }
-        // Group create (S1 spine): name plus at least 2 contacts. Only a
-        // mutual favorite with a known Nostr key can be added — the key
-        // bundle push rides the DM path, which needs both — so everyone
-        // else is shown greyed out and cannot be picked.
-        if (showNewGroupDialog) {
-            val groupEligibleNoiseHex = remember(people) {
-                people.mapNotNull { contact ->
-                    val status = runCatching {
-                        FavoritesPersistenceService.shared.getFavoriteStatus(contact.peerID)
-                    }.getOrNull() ?: return@mapNotNull null
-                    if (!status.isMutual || status.peerNostrPublicKey == null) {
-                        return@mapNotNull null
-                    }
-                    contact.id to ContactIdentityResolver.noiseKeyHex(
-                        status.peerNoisePublicKey
-                    )
-                }.toMap()
-            }
-            AlertDialog(
-                onDismissRequest = { showNewGroupDialog = false },
-                title = { Text(text = "New Group") },
-                text = {
-                    Column {
-                        TextField(
-                            value = newGroupName,
-                            onValueChange = { newGroupName = it },
-                            placeholder = { Text(text = "Group name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = "Pick at least 2 contacts. Only contacts " +
-                                "can be added to a group.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-                        )
-                        if (people.isEmpty()) {
-                            Text(
-                                text = "No contacts yet. Add a friend first.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.heightIn(max = 300.dp)
-                            ) {
-                                items(people, key = { it.id.lowercase() }) { contact ->
-                                    val noiseHex = groupEligibleNoiseHex[contact.id]
-                                    val selected = contact.id in selectedGroupMembers
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable(enabled = noiseHex != null) {
-                                                selectedGroupMembers =
-                                                    if (selected) selectedGroupMembers - contact.id
-                                                    else selectedGroupMembers + contact.id
-                                            }
-                                            .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Checkbox(
-                                            checked = selected,
-                                            onCheckedChange = if (noiseHex == null) null else { checked ->
-                                                selectedGroupMembers =
-                                                    if (checked) selectedGroupMembers + contact.id
-                                                    else selectedGroupMembers - contact.id
-                                            },
-                                            enabled = noiseHex != null
-                                        )
-                                        LinkzAvatar(
-                                            name = contact.displayName,
-                                            color = linkzAvatarColor(contact.id),
-                                            size = 40.dp,
-                                            photo = peerPhotos[contact.id]
-                                        )
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Text(
-                                            text = contact.displayName,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = if (noiseHex == null) {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        enabled = newGroupName.isNotBlank() &&
-                            selectedGroupMembers.size >= 2,
-                        onClick = {
-                            val noiseHexes = selectedGroupMembers.mapNotNull {
-                                groupEligibleNoiseHex[it]
-                            }
-                            val record = viewModel.createGroup(
-                                newGroupName.trim(),
-                                noiseHexes
-                            )
-                            if (record != null) {
-                                showNewGroupDialog = false
-                                newGroupName = ""
-                                selectedGroupMembers = emptySet()
-                                viewModel.showPrivateChatSheet(record.groupId)
-                            }
-                        }
-                    ) {
-                        Text(text = "Create")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showNewGroupDialog = false }) {
                         Text(text = "Cancel")
                     }
                 }

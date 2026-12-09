@@ -86,3 +86,53 @@ fun formatChatTime(timestampMs: Long, nowMs: Long = System.currentTimeMillis()):
 /** Short fingerprint for the Me tab, e.g. the first 12 characters. */
 fun shortFingerprint(fingerprint: String): String =
     fingerprint.takeIf { it.isNotBlank() }?.take(12) ?: ""
+
+/**
+ * Default group name, WeChat-style: the selected members' display names
+ * joined with ", ". The group create screen always passes a non-blank
+ * name, so the key manager's blank-name rejection stays a safety net.
+ */
+fun groupDefaultName(displayNames: List<String>): String =
+    displayNames.joinToString(", ")
+
+/** A–Z section key for a display name; "#" for anything not starting A–Z. */
+fun sectionKeyForName(displayName: String): Char {
+    val first = displayName.firstOrNull() ?: return '#'
+    val upper = first.uppercaseChar()
+    return if (upper in 'A'..'Z') upper else '#'
+}
+
+/** One letter section of a contact list. */
+data class ContactSection(val key: Char, val contacts: List<LinkzContact>)
+
+/**
+ * Groups contacts into A–Z sections by first letter of display name,
+ * each section sorted by name; "#" sorts last.
+ */
+fun groupContactsBySection(contacts: List<LinkzContact>): List<ContactSection> {
+    val sorted = contacts.sortedWith(
+        compareBy({ it.displayName.lowercase() }, { it.id.lowercase() })
+    )
+    return sorted.groupBy { sectionKeyForName(it.displayName) }
+        .map { (key, list) -> ContactSection(key, list) }
+        .sortedWith(compareBy({ it.key == '#' }, { it.key }))
+}
+
+/**
+ * Index-rail jump target for a tapped key: the first item of that
+ * section, or the nearest later section for a letter with no section
+ * (falling back to the last section); null when there is nowhere to go.
+ * '↑' always jumps to the top; '☆' and '#' need an exact section.
+ */
+fun railTargetIndex(key: Char, sectionFirstIndex: Map<Char, Int>): Int? {
+    if (key == '↑') return 0
+    sectionFirstIndex[key]?.let { return it }
+    if (key == '☆' || key == '#') return null
+    // Nearest later letter section; fall back to the last section.
+    val later = ('A'..'Z').firstOrNull { it > key && sectionFirstIndex.containsKey(it) }
+    if (later != null) return sectionFirstIndex[later]
+    val ordered = sectionFirstIndex.keys
+        .filter { it != '☆' }
+        .sortedWith(compareBy({ it == '#' }, { it }))
+    return ordered.lastOrNull()?.let { sectionFirstIndex[it] }
+}
