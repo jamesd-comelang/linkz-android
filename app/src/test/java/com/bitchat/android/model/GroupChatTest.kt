@@ -1,0 +1,474 @@
+package com.bitchat.android.model
+
+import java.security.MessageDigest
+import java.security.SecureRandom
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * JVM tests for the group-chat model (GroupChat): group IDs, record/bundle/
+ * control JSON round-trips, canonical signing bytes, the AES-GCM envelope,
+ * key retention, and the replay tracker. No Android APIs are used, so these
+ * run on the JVM in CI.
+ *
+ * Signing here uses a deterministic fake (SHA-256 of data + secret) so the
+ * sign/verify plumbing — canonical bytes, tamper rejection — is covered
+ * without a Context. Real Ed25519 signing is covered by
+ * GroupKeyManagerTest (Robolectric), which signs through EncryptionService.
+ */
+class GroupChatTest {
+
+    private fun sampleKey(random: SecureRandom = SecureRandom()): ByteArray {
+        val key = ByteArray(GROUP_KEY_BYTES)
+        random.nextBytes(key)
+        return key
+    }
+
+    private fun sampleMember(seq: Int, suffix: String = "a"): GroupMember = GroupMember(
+        noiseKeyHex = suffix.repeat(64),
+        nostrPubkeyHex = "b".repeat(64),
+        ed25519SigningKeyHex = "c".repeat(64),
+        role = if (seq == 1) GroupRole.OWNER else GroupRole.MEMBER,
+        status = GroupMemberStatus.ACTIVE,
+        joinedAt = 1_700_000_000_000L,
+        seq = seq
+    )
+
+    private fun sampleRecord(): GroupRecord = GroupRecord(
+        groupId = GroupChat.generateGroupId(),
+        groupName = "Weekend Riders",
+        lifecycleStatus = GroupLifecycle.ACTIVE,
+        ownerNoiseKeyHex = "a".repeat(64),
+        members = listOf(sampleMember(1), sampleMember(2, "d")),
+        latestAnnouncement = null,
+        rosterRevision = 1L,
+        controlSequence = 0L,
+        createdAt = 1_700_000_000_000L
+    )
+
+    /** Fake signer: SHA-256(data + secret). The verifier recomputes it; the public key is ignored. */
+    private val fakeSecret = "test-secret".toByteArray(Charsets.UTF_8)
+    private val fakeSigner: (ByteArray) -> ByteArray? = { data ->
+        MessageDigest.getInstance("SHA-256").digest(data + fakeSecret)
+    }
+    private val fakeVerifier: (ByteArray, ByteArray, ByteArray) -> Boolean = { signature, data, _ ->
+        signature.contentEquals(MessageDigest.getInstance("SHA-256").digest(data + fakeSecret))
+    }
+
+    // MARK: - Group IDs
+
+    @Test
+    fun `generated group id is valid and 256-bit`() {
+        val id = GroupChat.generateGroupId()
+        assertTrue(GroupChat.isValidGroupId(id))
+        assertTrue(GroupChat.isGroupId(id))
+        assertEquals(6 + 64, id.length)
+    }
+
+    @Test
+    fun `generated group ids differ`() {
+        assertNotEquals(GroupChat.generateGroupId(), GroupChat.generateGroupId())
+    }
+
+    @Test
+    fun `group id validation rejects bad forms`() {
+        assertFalse(GroupChat.isValidGroupId("group_" + "a".repeat(63)))
+        assertFalse(GroupChat.isValidGroupId("group_" + "a".repeat(65)))
+        assertFalse(GroupChat.isValidGroupId("group_" + "g".repeat(64)))
+        assertFalse(GroupChat.isValidGroupId("contact_" + "a".repeat(64)))
+        assertFalse(GroupChat.isValidGroupId(""))
+        assertFalse(GroupChat.isGroupId("contact_" + "a".repeat(64)))
+    }
+
+    // MARK: - Records
+
+    @Test
+    fun `record json round-trip preserves every field`() {
+        val record = sampleRecord().copy(
+            latestAnnouncement = GroupAnnouncement("Meet at 9", 2L, 1L, 1_700_000_000_100L)
+        )
+        val decoded = GroupChat.decodeRecord(GroupChat.encodeRecord(record))
+        assertEquals(record, decoded)
+    }
+
+    @Test
+    fun `record decode rejects a bad group id`() {
+        val record = sampleRecord().copy(groupId = "not-a-group")
+        assertNull(GroupChat.decodeRecord(GroupChat.encodeRecord(record)))
+    }
+
+    @Test
+    fun `record decode rejects malformed json`() {
+        assertNull(GroupChat.decodeRecord("{not json"))
+        assertNull(GroupChat.decodeRecord(""))
+    }
+
+    @Test
+    fun `records map round-trip drops malformed keys`() {
+        val record = sampleRecord()
+        val encoded = GroupChat.encodeRecords(mapOf(record.groupId to record, "bogus" to record))
+        val decoded = GroupChat.decodeRecords(encoded)
+        assertEquals(mapOf(record.groupId to record), decoded)
+    }
+
+    @Test
+    fun `owner entry and active members resolve from the roster`() {
+        val record = sampleRecord()
+        assertEquals(1, record.ownerEntry()?.seq)
+        assertEquals(2, record.activeMembers().size)
+        assertEquals(2, record.memberForNoiseKey("d".repeat(64))?.seq)
+        assertNull(record.memberForNoiseKey("e".repeat(64)))
+        assertEquals(1, record.memberForNostrPubkey("b".repeat(64))?.seq)
+    }
+
+    @Test
+    fun `roster hash is deterministic and changes with the roster`() {
+        val record = sampleRecord()
+        val hash = GroupChat.computeRosterHash(record, ownerEpoch = 1, currentKeyVersion = 1)
+        assertNotNull(hash)
+        assertEquals(hash, GroupChat.computeRosterHash(record, ownerEpoch = 1, currentKeyVersion = 1))
+        val renamed = record.copy(groupName = "Other Name")
+        assertNotEquals(hash, GroupChat.computeRosterHash(renamed, ownerEpoch = 1, currentKeyVersion = 1))
+        val removed = record.copy(members = record.members.dropLast(1))
+        assertNotEquals(hash, GroupChat.computeRosterHash(removed, ownerEpoch = 1, currentKeyVersion = 1))
+        assertNotEquals(hash, GroupChat.computeRosterHash(record, ownerEpoch = 2, currentKeyVersion = 1))
+    }
+
+    // MARK: - Canonical bytes
+
+    @Test
+    fun `canonical bytes are deterministic and field-sensitive`() {
+        val a = GroupChat.canonicalBytes("Domain", "x", "yy")
+        val b = GroupChat.canonicalBytes("Domain", "x", "yy")
+        assertArrayEquals(a, b)
+        assertFalse(a.contentEquals(GroupChat.canonicalBytes("Domain", "x", "yz")))
+        assertFalse(a.contentEquals(GroupChat.canonicalBytes("Other", "x", "yy")))
+        // Length-prefixing keeps ("ab", "c") distinct from ("a", "bc").
+        assertFalse(
+            GroupChat.canonicalBytes("D", "ab", "c")
+                .contentEquals(GroupChat.canonicalBytes("D", "a", "bc"))
+        )
+    }
+
+    // MARK: - Key bundles
+
+    private fun sampleBundle(): GroupKeyBundle {
+        val record = sampleRecord()
+        val rosterHash = GroupChat.computeRosterHash(record, ownerEpoch = 1, currentKeyVersion = 1)!!
+        return GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = 1,
+            keyHex = sampleKey().let { it.toHexString() },
+            rosterRevision = 1L,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            previousKeyVersion = 0
+        )
+    }
+
+    @Test
+    fun `bundle json round-trip preserves every field`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        val decoded = GroupChat.decodeBundle(GroupChat.encodeBundle(bundle))
+        assertEquals(bundle, decoded)
+    }
+
+    @Test
+    fun `bundle signature verifies and tampering is rejected`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        assertTrue(bundle.verifySignature("c".repeat(64), fakeVerifier))
+        // Tamper with the key after signing: the signature no longer matches.
+        val tamperedKey = bundle.copy(keyHex = sampleKey().let { it.toHexString() })
+        assertFalse(tamperedKey.verifySignature("c".repeat(64), fakeVerifier))
+        // Tamper with the version after signing.
+        assertFalse(bundle.copy(keyVersion = 2).verifySignature("c".repeat(64), fakeVerifier))
+        // An unsigned bundle never verifies.
+        assertFalse(sampleBundle().verifySignature("c".repeat(64), fakeVerifier))
+        // A bad signature never verifies.
+        assertFalse(bundle.copy(signatureHex = "00".repeat(32)).verifySignature("c".repeat(64), fakeVerifier))
+    }
+
+    @Test
+    fun `bundle decode rejects a bad key`() {
+        val bundle = sampleBundle().copy(keyHex = "zz")
+        assertNull(GroupChat.decodeBundle(GroupChat.encodeBundle(bundle)))
+    }
+
+    // MARK: - Control events
+
+    @Test
+    fun `snapshot control event signs and verifies`() {
+        val record = sampleRecord()
+        val rosterHash = GroupChat.computeRosterHash(record, ownerEpoch = 1, currentKeyVersion = 1)!!
+        val event = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature(fakeSigner)!!
+        assertTrue(event.verifySignature("c".repeat(64), fakeVerifier))
+        // Tamper with the snapshot payload after signing.
+        assertFalse(event.copy(deltaJson = "{}").verifySignature("c".repeat(64), fakeVerifier))
+        val decoded = GroupChat.decodeControlEvent(GroupChat.encodeControlEvent(event))
+        assertEquals(event, decoded)
+        assertEquals(record, GroupChat.decodeRecord(decoded!!.deltaJson!!))
+    }
+
+    // MARK: - Message payload
+
+    @Test
+    fun `message payload round-trips`() {
+        val messageBytes = "hello".toByteArray(Charsets.UTF_8)
+        val encoded = GroupMessagePayload.encode(42L, messageBytes)!!
+        val decoded = GroupMessagePayload.decode(encoded)!!
+        assertEquals(42L, decoded.sequenceNumber)
+        assertArrayEquals(messageBytes, decoded.messageBytes)
+    }
+
+    @Test
+    fun `message payload over the ceiling is rejected, never truncated`() {
+        val tooBig = ByteArray(GROUP_MAX_PLAINTEXT_BYTES) { 1 }
+        assertNull(GroupMessagePayload.encode(1L, tooBig))
+        val justFits = ByteArray(GROUP_MAX_PLAINTEXT_BYTES - 9) { 1 }
+        assertNotNull(GroupMessagePayload.encode(1L, justFits))
+    }
+
+    @Test
+    fun `message payload decode rejects bad versions and short input`() {
+        val encoded = GroupMessagePayload.encode(7L, "x".toByteArray(Charsets.UTF_8))!!
+        val wrongVersion = encoded.copyOf().also { it[0] = 2 }
+        assertNull(GroupMessagePayload.decode(wrongVersion))
+        assertNull(GroupMessagePayload.decode(ByteArray(8)))
+        assertNull(GroupMessagePayload.decode(ByteArray(0)))
+    }
+
+    // MARK: - Envelope
+
+    @Test
+    fun `envelope round-trips with the right key and sender`() {
+        val key = sampleKey()
+        val nonce = GroupChat.freshNonce()
+        val plaintext = GroupMessagePayload.encode(3L, "hi".toByteArray(Charsets.UTF_8))!!
+        val groupId = GroupChat.generateGroupId()
+        val sender = "a".repeat(64)
+        val wire = GroupChat.sealEnvelope(
+            marker = GROUP_MESSAGE_MARKER,
+            keyBytes = key,
+            nonce = nonce,
+            groupId = groupId,
+            senderNoiseKeyHex = sender,
+            keyVersion = 1,
+            plaintext = plaintext
+        )!!
+        val parsed = GroupChat.parseWireEnvelope(wire)!!
+        assertEquals(GROUP_MESSAGE_MARKER, parsed.marker)
+        assertEquals(1, parsed.keyVersion)
+        assertArrayEquals(nonce, parsed.nonce)
+        val opened = GroupChat.openEnvelope(parsed, key, groupId, sender)
+        assertArrayEquals(plaintext, opened)
+    }
+
+    @Test
+    fun `envelope open fails with the wrong key`() {
+        val key = sampleKey()
+        val groupId = GroupChat.generateGroupId()
+        val wire = GroupChat.sealEnvelope(
+            marker = GROUP_MESSAGE_MARKER,
+            keyBytes = key,
+            nonce = GroupChat.freshNonce(),
+            groupId = groupId,
+            senderNoiseKeyHex = "a".repeat(64),
+            keyVersion = 1,
+            plaintext = "hi".toByteArray(Charsets.UTF_8)
+        )!!
+        val parsed = GroupChat.parseWireEnvelope(wire)!!
+        assertNull(GroupChat.openEnvelope(parsed, sampleKey(), groupId, "a".repeat(64)))
+    }
+
+    @Test
+    fun `envelope open fails on tampered ciphertext`() {
+        val key = sampleKey()
+        val groupId = GroupChat.generateGroupId()
+        val sender = "a".repeat(64)
+        val wire = GroupChat.sealEnvelope(
+            marker = GROUP_MESSAGE_MARKER,
+            keyBytes = key,
+            nonce = GroupChat.freshNonce(),
+            groupId = groupId,
+            senderNoiseKeyHex = sender,
+            keyVersion = 1,
+            plaintext = "hi".toByteArray(Charsets.UTF_8)
+        )!!
+        val tampered = wire.copyOf().also { it[it.size - 1] = (it[it.size - 1].toInt() xor 0x01).toByte() }
+        val parsed = GroupChat.parseWireEnvelope(tampered)!!
+        assertNull(GroupChat.openEnvelope(parsed, key, groupId, sender))
+    }
+
+    @Test
+    fun `envelope open fails when the AAD sender is wrong`() {
+        val key = sampleKey()
+        val groupId = GroupChat.generateGroupId()
+        val wire = GroupChat.sealEnvelope(
+            marker = GROUP_MESSAGE_MARKER,
+            keyBytes = key,
+            nonce = GroupChat.freshNonce(),
+            groupId = groupId,
+            senderNoiseKeyHex = "a".repeat(64),
+            keyVersion = 1,
+            plaintext = "hi".toByteArray(Charsets.UTF_8)
+        )!!
+        val parsed = GroupChat.parseWireEnvelope(wire)!!
+        // A member encrypting as another member is rejected: the AAD is
+        // rebuilt from the outer (roster-resolved) identity, not the claim.
+        assertNull(GroupChat.openEnvelope(parsed, key, groupId, "d".repeat(64)))
+        assertNull(GroupChat.openEnvelope(parsed, key, GroupChat.generateGroupId(), "a".repeat(64)))
+    }
+
+    @Test
+    fun `envelope parse rejects malformed wire bytes`() {
+        assertNull(GroupChat.parseWireEnvelope(ByteArray(0)))
+        assertNull(GroupChat.parseWireEnvelope(ByteArray(10)))
+        val key = sampleKey()
+        val wire = GroupChat.sealEnvelope(
+            marker = GROUP_MESSAGE_MARKER,
+            keyBytes = key,
+            nonce = GroupChat.freshNonce(),
+            groupId = GroupChat.generateGroupId(),
+            senderNoiseKeyHex = "a".repeat(64),
+            keyVersion = 1,
+            plaintext = "hi".toByteArray(Charsets.UTF_8)
+        )!!
+        // Unknown marker.
+        assertNull(GroupChat.parseWireEnvelope(wire.copyOf().also { it[0] = 0x37 }))
+        // Unknown protocol version.
+        assertNull(GroupChat.parseWireEnvelope(wire.copyOf().also { it[1] = 2 }))
+        // Control marker parses (the control path dispatches on it).
+        val controlWire = GroupChat.sealEnvelope(
+            marker = GROUP_CONTROL_MARKER,
+            keyBytes = key,
+            nonce = GroupChat.freshNonce(),
+            groupId = GroupChat.generateGroupId(),
+            senderNoiseKeyHex = "a".repeat(64),
+            keyVersion = 1,
+            plaintext = "x".toByteArray(Charsets.UTF_8)
+        )!!
+        assertEquals(GROUP_CONTROL_MARKER, GroupChat.parseWireEnvelope(controlWire)!!.marker)
+    }
+
+    @Test
+    fun `fresh nonces differ`() {
+        assertFalse(GroupChat.freshNonce().contentEquals(GroupChat.freshNonce()))
+    }
+
+    // MARK: - Key retention
+
+    @Test
+    fun `retention keeps current plus previous only`() {
+        assertTrue(GroupChat.isKeyVersionRetained(5, 5))
+        assertTrue(GroupChat.isKeyVersionRetained(4, 5))
+        assertFalse(GroupChat.isKeyVersionRetained(3, 5))
+        assertFalse(GroupChat.isKeyVersionRetained(6, 5))
+        assertEquals(setOf(1), GroupChat.retainedVersions(1))
+        assertEquals(setOf(2, 1), GroupChat.retainedVersions(2))
+        assertEquals(setOf(5, 4), GroupChat.retainedVersions(5))
+    }
+
+    // MARK: - Replay tracker
+
+    @Test
+    fun `replay tracker accepts first, drops duplicate message id`() {
+        val tracker = GroupReplayTracker()
+        val sender = "a".repeat(64)
+        assertTrue(tracker.shouldAccept(sender, 1, 1L, "msg-1"))
+        assertFalse(tracker.shouldAccept(sender, 1, 1L, "msg-1"))
+        // Same sequence under a different message id is also a replay.
+        assertFalse(tracker.shouldAccept(sender, 1, 1L, "msg-2"))
+    }
+
+    @Test
+    fun `replay tracker accepts higher sequences and in-window out-of-order`() {
+        val tracker = GroupReplayTracker()
+        val sender = "a".repeat(64)
+        assertTrue(tracker.shouldAccept(sender, 1, 1L, "m1"))
+        assertTrue(tracker.shouldAccept(sender, 1, 3L, "m3"))
+        assertTrue(tracker.shouldAccept(sender, 1, 2L, "m2"))
+        assertFalse(tracker.shouldAccept(sender, 1, 2L, "m2-again"))
+        assertTrue(tracker.shouldAccept(sender, 1, 4L, "m4"))
+    }
+
+    @Test
+    fun `replay tracker drops sequences below the window`() {
+        val tracker = GroupReplayTracker()
+        val sender = "a".repeat(64)
+        assertTrue(tracker.shouldAccept(sender, 1, 1L, "m1"))
+        assertTrue(tracker.shouldAccept(sender, 1, 2000L, "m2000"))
+        // 1 is now below the 1024-sequence window ending at 2000.
+        assertFalse(tracker.shouldAccept(sender, 1, 1L, "m1-late"))
+        // A gap never drops a valid message: 1999 is in-window and unseen.
+        assertTrue(tracker.shouldAccept(sender, 1, 1999L, "m1999"))
+    }
+
+    @Test
+    fun `replay tracker scopes state per sender and key version`() {
+        val tracker = GroupReplayTracker()
+        assertTrue(tracker.shouldAccept("a".repeat(64), 1, 1L, "m1"))
+        assertTrue(tracker.shouldAccept("d".repeat(64), 1, 1L, "m1"))
+        assertTrue(tracker.shouldAccept("a".repeat(64), 2, 1L, "m1"))
+        assertFalse(tracker.shouldAccept("a".repeat(64), 1, 1L, "m1-dup"))
+    }
+
+    @Test
+    fun `replay tracker rejects blank message ids`() {
+        val tracker = GroupReplayTracker()
+        assertFalse(tracker.shouldAccept("a".repeat(64), 1, 1L, ""))
+    }
+
+    @Test
+    fun `replay tracker highest sequences round-trip through restore`() {
+        val tracker = GroupReplayTracker()
+        val sender = "a".repeat(64)
+        tracker.shouldAccept(sender, 1, 5L, "m5")
+        tracker.shouldAccept(sender, 1, 6L, "m6")
+        val restored = GroupReplayTracker()
+        restored.restoreHighestSequences(tracker.highestSequences())
+        // 5 is now at the highest for this sender, so it replays as seen.
+        assertFalse(restored.shouldAccept(sender, 1, 5L, "m5-new"))
+        assertTrue(restored.shouldAccept(sender, 1, 7L, "m7"))
+    }
+
+    // MARK: - Join payload
+
+    @Test
+    fun `join payload json round-trips`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        val record = sampleRecord()
+        val event = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = bundle.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = bundle.ownerIdentity,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = bundle.rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature(fakeSigner)!!
+        val payload = GroupJoinPayload(bundle, event)
+        val decoded = GroupChat.decodeJoinPayload(GroupChat.encodeJoinPayload(payload))
+        assertEquals(payload, decoded)
+    }
+}
