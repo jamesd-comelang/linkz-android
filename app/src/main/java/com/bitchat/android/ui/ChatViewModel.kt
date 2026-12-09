@@ -275,6 +275,8 @@ class ChatViewModel(
     val connectedPeers: StateFlow<List<String>> = state.connectedPeers
     val nickname: StateFlow<String> = state.nickname
     val isConnected: StateFlow<Boolean> = state.isConnected
+    val meshHeardPeers: StateFlow<Set<String>> = state.meshHeardPeers
+    val isNostrConnected: StateFlow<Boolean> = state.isNostrConnected
     val privateChats: StateFlow<Map<String, List<BitchatMessage>>> = state.privateChats
     val selectedPrivateChatPeer: StateFlow<String?> = state.selectedPrivateChatPeer
     val unreadPrivateMessages: StateFlow<Set<String>> = state.unreadPrivateMessages
@@ -575,6 +577,13 @@ class ChatViewModel(
             try { com.bitchat.android.services.AppStateStore.peers.collect { peers ->
                 state.setConnectedPeers(peers)
                 state.setIsConnected(peers.isNotEmpty())
+            } } catch (_: Exception) { }
+        }
+        // Surface Nostr relay connectivity for the #mesh header hide rule:
+        // the #mesh status must not show while relays are connected.
+        viewModelScope.launch {
+            try { com.bitchat.android.nostr.NostrRelayManager.shared.isConnected.collect { connected ->
+                state.setIsNostrConnected(connected)
             } } catch (_: Exception) { }
         }
         viewModelScope.launch {

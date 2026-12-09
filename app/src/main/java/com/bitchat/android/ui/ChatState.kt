@@ -44,6 +44,19 @@ class ChatState(
     
     private val _isConnected = MutableStateFlow<Boolean>(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    // #mesh "heard" peers: distinct peers from whom a #mesh chat message
+    // (BLE MESSAGE 0x02) has arrived. BLE connects, scans, and ANNOUNCE
+    // heartbeats never add entries; entries expire on the stale-peer timeout
+    // (see MeshHeardTracker). User rule 2026-12-08.
+    private val meshHeardTracker = MeshHeardTracker()
+    private val _meshHeardPeers = MutableStateFlow<Set<String>>(emptySet())
+    val meshHeardPeers: StateFlow<Set<String>> = _meshHeardPeers.asStateFlow()
+
+    // Nostr relay connectivity, surfaced for the #mesh header hide rule:
+    // the #mesh status must not show while relays are connected.
+    private val _isNostrConnected = MutableStateFlow(false)
+    val isNostrConnected: StateFlow<Boolean> = _isNostrConnected.asStateFlow()
     
     // Private chats
     private val _privateChats = MutableStateFlow<Map<String, List<BitchatMessage>>>(emptyMap())
@@ -173,6 +186,8 @@ class ChatState(
     // Getters for internal state access
     fun getMessagesValue() = _messages.value
     fun getConnectedPeersValue() = _connectedPeers.value
+    fun getMeshHeardPeersValue() = _meshHeardPeers.value
+    fun getIsNostrConnectedValue() = _isNostrConnected.value
     fun getNicknameValue() = _nickname.value
     fun getPrivateChatsValue() = _privateChats.value
     fun getSelectedPrivateChatPeerValue() = _selectedPrivateChatPeer.value
@@ -221,6 +236,20 @@ class ChatState(
     
     fun setIsConnected(connected: Boolean) {
         _isConnected.value = connected
+    }
+
+    /** Records that [peerID] pinged us on #mesh with a chat message. */
+    fun recordMeshHeard(peerID: String) {
+        _meshHeardPeers.value = meshHeardTracker.record(peerID)
+    }
+
+    /** Drops #mesh heard entries older than the stale-peer timeout. */
+    fun pruneMeshHeardPeers() {
+        _meshHeardPeers.value = meshHeardTracker.prune()
+    }
+
+    fun setIsNostrConnected(connected: Boolean) {
+        _isNostrConnected.value = connected
     }
     
     fun setPrivateChats(chats: Map<String, List<BitchatMessage>>) {

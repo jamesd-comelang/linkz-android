@@ -4,6 +4,7 @@ import com.bitchat.android.mesh.BluetoothMeshDelegate
 import com.bitchat.android.ui.NotificationTextUtils
 import com.bitchat.android.mesh.MeshService
 import com.bitchat.android.model.BitchatMessage
+import com.bitchat.android.model.BitchatMessageType
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.services.ContactDirectory
 import kotlinx.coroutines.CoroutineScope
@@ -114,8 +115,15 @@ class MeshDelegateHandler(
                     }
                 }
             } else {
-                // Public mesh message: AppStateStore is the source of truth; avoid double-adding to UI state
-                // Still run mention detection/notifications
+                // Public mesh message (#mesh timeline): AppStateStore is the source of truth;
+                // avoid double-adding to UI state. Still run mention detection/notifications.
+                // Ping-gated #mesh status (user rule 2026-12-08): only a plain text chat
+                // message (BLE MESSAGE 0x02) counts as a ping. ANNOUNCE heartbeats never
+                // arrive here as messages, and file/voice messages (Audio/Image/File types)
+                // do not count.
+                if (message.type == BitchatMessageType.Message) {
+                    message.senderPeerID?.let { state.recordMeshHeard(it) }
+                }
                 checkAndTriggerMeshMentionNotification(message)
             }
             
@@ -133,6 +141,9 @@ class MeshDelegateHandler(
     private suspend fun processPeerUpdate(mergedPeers: List<String>) {
         state.setConnectedPeers(mergedPeers)
         state.setIsConnected(mergedPeers.isNotEmpty())
+        // Peer list changed — including PeerManager dropping a stale peer — so
+        // expire #mesh heard entries past the stale-peer timeout.
+        state.pruneMeshHeardPeers()
         
         // Flush router outbox for any peers that just connected (and their noiseHex aliases)
         runCatching { com.bitchat.android.services.MessageRouter.tryGetInstance()?.onPeersUpdated(mergedPeers) }
