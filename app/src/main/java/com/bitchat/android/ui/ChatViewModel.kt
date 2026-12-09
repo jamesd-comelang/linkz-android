@@ -586,6 +586,16 @@ class ChatViewModel(
                 state.setIsNostrConnected(connected)
             } } catch (_: Exception) { }
         }
+        // Expire #mesh heard entries on the same cadence PeerManager uses for
+        // stale-peer cleanup, so the count also drops when no peer-list update
+        // or new message arrives to trigger a prune. No new constant: reuses
+        // PEER_CLEANUP_INTERVAL_MS; StateFlow only emits when the set changes.
+        viewModelScope.launch {
+            while (true) {
+                delay(com.bitchat.android.util.AppConstants.Mesh.PEER_CLEANUP_INTERVAL_MS)
+                state.pruneMeshHeardPeers()
+            }
+        }
         viewModelScope.launch {
             try { com.bitchat.android.services.AppStateStore.publicMessages.collect { msgs ->
                 // Source of truth is AppStateStore; replace to avoid duplicate keys in LazyColumn
