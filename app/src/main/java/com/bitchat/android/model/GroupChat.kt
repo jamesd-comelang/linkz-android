@@ -68,6 +68,9 @@ const val GROUP_MAX_MEMBERS: Int = 500
 /** Creation-screen selection rule: the creator must select at least 2 invitees (creator + 2 = 3). */
 const val GROUP_MIN_INVITEES: Int = 2
 
+/** WeChat custom group-name limit (plan §1.5). Longer names are truncated at creation. */
+const val GROUP_NAME_MAX_CHARS: Int = 30
+
 /** DM content prefix for a group key-bundle push. A DM whose content starts with this is a bundle, not a chat message. */
 const val GROUP_BUNDLE_DM_PREFIX: String = "linkz-group-bundle-v1:"
 
@@ -307,6 +310,23 @@ data class GroupControlEvent(
 data class GroupJoinPayload(
     val bundle: GroupKeyBundle,
     val snapshot: GroupControlEvent
+)
+
+/**
+ * One durable group-outbox entry (plan v15 Phase 1). The sealed envelope
+ * bytes are persisted BEFORE the send attempt, so a crash or a failed
+ * send can be retried later by resending the exact bytes — never
+ * re-encrypting. `envelopeBase64` is standard Base64 of the full wire
+ * bytes (`[marker][envelope]`). An entry is deleted once its send call
+ * succeeds (Sent); it never becomes Delivered.
+ */
+data class GroupOutboxEntry(
+    val groupId: String,
+    val messageId: String,
+    val envelopeBase64: String,
+    val sequenceNumber: Long,
+    val createdAtMs: Long,
+    val attempts: Int = 0
 )
 
 // MARK: - Group message payload (AES-GCM plaintext)
@@ -556,6 +576,22 @@ object GroupChat {
             parsed.filterKeys { isValidGroupId(it) }
         } catch (_: Exception) {
             emptyMap()
+        }
+    }
+
+    /** Encode a group-outbox list for DataManager prefs. */
+    fun encodeOutbox(entries: List<GroupOutboxEntry>): String = gson.toJson(entries)
+
+    /** Decode a group-outbox list. Malformed JSON yields an empty outbox, never a crash. */
+    fun decodeOutbox(json: String?): List<GroupOutboxEntry> {
+        if (json.isNullOrBlank()) return emptyList()
+        return try {
+            val type = com.google.gson.reflect.TypeToken.getParameterized(
+                List::class.java, GroupOutboxEntry::class.java
+            ).type
+            gson.fromJson<List<GroupOutboxEntry>>(json, type) ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 

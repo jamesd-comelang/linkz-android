@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import com.bitchat.android.geohash.DEFAULT_LIVE_LOCATION_ENABLED
+import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupOutboxEntry
+import com.bitchat.android.model.GroupRecord
 import com.bitchat.android.nostr.FriendRequest
 import com.google.gson.Gson
 import kotlin.random.Random
@@ -560,6 +563,62 @@ class DataManager(private val context: Context) {
         return _geohashBlockedUsers.contains(pubkeyHex)
     }
     
+    // MARK: - Group chat records, outbox, and replay state (plan v15 Phase 1)
+    //
+    // Group records (metadata, no key material) live here in plain prefs,
+    // following the friend-requests JSON pattern. Key material lives in the
+    // encrypted identity store via GroupKeyManager, never here.
+
+    /** groupId → record. Malformed JSON yields an empty map, never a crash. */
+    fun loadGroupRecords(): Map<String, GroupRecord> =
+        GroupChat.decodeRecords(prefs.getString("group_records", null))
+
+    fun saveGroupRecords(records: Map<String, GroupRecord>) {
+        prefs.edit().putString("group_records", GroupChat.encodeRecords(records)).apply()
+    }
+
+    /** Durable group outbox: one entry per unsent group message envelope. */
+    fun loadGroupOutbox(): List<GroupOutboxEntry> =
+        GroupChat.decodeOutbox(prefs.getString("group_outbox", null))
+
+    fun saveGroupOutbox(entries: List<GroupOutboxEntry>) {
+        prefs.edit().putString("group_outbox", GroupChat.encodeOutbox(entries)).apply()
+    }
+
+    /**
+     * Highest accepted per-sender sequence per (group, sender, keyVersion),
+     * keyed `"$groupId|$senderNoiseKeyHex|$keyVersion"`. Persisted so a
+     * restart cannot replay an already-seen sequence as new.
+     */
+    fun loadGroupHighestSequences(): Map<String, Long> =
+        decodeLongMap(prefs.getString("group_highest_sequences", null))
+
+    fun saveGroupHighestSequences(sequences: Map<String, Long>) {
+        prefs.edit().putString("group_highest_sequences", encodeLongMap(sequences)).apply()
+    }
+
+    /** This device's own per-group send sequence (groupId → next sequence to use is stored as last used). */
+    fun loadGroupOwnSequences(): Map<String, Long> =
+        decodeLongMap(prefs.getString("group_own_sequences", null))
+
+    fun saveGroupOwnSequences(sequences: Map<String, Long>) {
+        prefs.edit().putString("group_own_sequences", encodeLongMap(sequences)).apply()
+    }
+
+    private fun encodeLongMap(map: Map<String, Long>): String = gson.toJson(map)
+
+    private fun decodeLongMap(json: String?): Map<String, Long> {
+        if (json.isNullOrBlank()) return emptyMap()
+        return try {
+            val type = com.google.gson.reflect.TypeToken.getParameterized(
+                Map::class.java, String::class.java, Long::class.javaObjectType
+            ).type
+            gson.fromJson<Map<String, Long>>(json, type) ?: emptyMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
     // MARK: - Emergency Clear
     
     fun clearAllData() {

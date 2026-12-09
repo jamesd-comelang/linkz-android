@@ -1,0 +1,384 @@
+package com.bitchat.android.services
+
+import android.content.Context
+import android.util.Base64
+import androidx.test.core.app.ApplicationProvider
+import com.bitchat.android.crypto.EncryptionService
+import com.bitchat.android.favorites.FavoritesPersistenceService
+import com.bitchat.android.model.GROUP_BUNDLE_DM_PREFIX
+import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.GroupKeyBundle
+import com.bitchat.android.model.GroupLifecycle
+import com.bitchat.android.model.GroupMember
+import com.bitchat.android.model.GroupMemberStatus
+import com.bitchat.android.model.GroupOutboxEntry
+import com.bitchat.android.model.GroupRecord
+import com.bitchat.android.model.GroupRole
+import com.bitchat.android.model.GroupJoinPayload
+import com.bitchat.android.ui.DataManager
+import com.google.gson.Gson
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+/**
+ * Robolectric tests for GroupKeyManager: the encrypted key store, the
+ * durable outbox, own-sequence persistence, bundle-DM consumption, and
+ * instant-add creation. Real Ed25519 signing runs here (EncryptionService
+ * under Robolectric), so bundle sign/verify is exercised end to end —
+ * the pure-JVM model test can only use a fake signer.
+ *
+ * Synthetic identities only: fake 64-hex Noise keys / npubs, never real
+ * user data.
+ */
+@RunWith(RobolectricTestRunner::class)
+class GroupKeyManagerTest {
+
+    private val gson = Gson()
+
+    private lateinit var context: Context
+    private lateinit var manager: GroupKeyManager
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("bitchat_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        resetSingleton(GroupKeyManager::class.java, "INSTANCE")
+        resetSingleton(FavoritesPersistenceService::class.java, "INSTANCE")
+        FavoritesPersistenceService.initialize(context)
+        manager = GroupKeyManager.getInstance(context)
+    }
+
+    private fun resetSingleton(clazz: Class<*>, field: String) {
+        try {
+            clazz.getDeclaredField(field).apply { isAccessible = true }.set(null, null)
+        } catch (_: Exception) {
+            // Already null or already reset; the fresh prefs above keep state clean.
+        }
+    }
+
+    private fun fakeNoiseKey(seed: Int): String = "%064x".format(seed.toLong())
+
+    private fun addMutualFavorite(noiseKeyHex: String, npubHex: String, nickname: String) {
+        val keyBytes = ContactIdentityResolver.bytesFromHex(noiseKeyHex)!!
+        val fps = FavoritesPersistenceService.shared
+        fps.updateFavoriteStatus(keyBytes, nickname, true)
+        fps.updatePeerFavoritedUs(keyBytes, true)
+        fps.updateNostrPublicKey(keyBytes, npubHex)
+    }
+
+    @Test
+    fun `key store round-trips and prunes to current plus previous version`() {
+        val groupId = GroupChat.generateGroupId()
+        val key1 = ByteArray(32) { 1 }
+        val key2 = ByteArray(32) { 2 }
+        val key3 = ByteArray(32) { 3 }
+
+        manager.storeKeyVersion(groupId, 1, key1, 1L)
+        manager.storeKeyVersion(groupId, 2, key2, 2L)
+        assertTrue(manager.keyBytes(groupId, 1)!!.contentEquals(key1))
+        assertTrue(manager.keyBytes(groupId, 2)!!.contentEquals(key2))
+
+        // Storing v3 supersedes v1 by 2 versions: v1 is deleted immediately.
+        manager.storeKeyVersion(groupId, 3, key3, 3L)
+        assertNull(manager.keyBytes(groupId, 1))
+        assertTrue(manager.keyBytes(groupId, 2)!!.contentEquals(key2))
+        assertTrue(manager.keyBytes(groupId, 3)!!.contentEquals(key3))
+        assertEquals(setOf(2, 3), manager.retainedKeyVersions(groupId))
+    }
+
+    @Test
+    fun `key usage counters accumulate without changing the key`() {
+        val groupId = GroupChat.generateGroupId()
+        val key = ByteArray(32) { 7 }
+        manager.storeKeyVersion(groupId, 1, key, 1L)
+        manager.recordKeyUsage(groupId, 1, 100)
+        manager.recordKeyUsage(groupId, 1, 50)
+        assertTrue(manager.keyBytes(groupId, 1)!!.contentEquals(key))
+    }
+
+    @Test
+    fun `outbox entry survives a round-trip and is removed when marked sent`() {
+        val entry = GroupOutboxEntry(
+            groupId = GroupChat.generateGroupId(),
+            messageId = "msg-1",
+            envelopeBase64 = Base64.encodeToString(byteArrayOf(0x35, 1, 2, 3), Base64.NO_WRAP),
+            sequenceNumber = 1L,
+            createdAtMs = 1234L
+        )
+        manager.enqueueOutbox(entry)
+
+        val loaded = manager.loadOutbox()
+        assertEquals(1, loaded.size)
+        assertEquals("msg-1", loaded[0].messageId)
+        assertEquals(1L, loaded[0].sequenceNumber)
+
+        manager.markOutboxSent("msg-1")
+        assertTrue(manager.loadOutbox().isEmpty())
+    }
+
+    @Test
+    fun `own sequences increment and persist across manager instances`() {
+        val groupId = GroupChat.generateGroupId()
+        assertEquals(1L, manager.nextOwnSequence(groupId))
+        assertEquals(2L, manager.nextOwnSequence(groupId))
+
+        resetSingleton(GroupKeyManager::class.java, "INSTANCE")
+        val fresh = GroupKeyManager.getInstance(context)
+        assertEquals(3L, fresh.nextOwnSequence(groupId))
+    }
+
+    @Test
+    fun `createGroup rejects blank name and fewer than 2 invitees`() {
+        assertNull(manager.createGroup("  ", listOf(fakeNoiseKey(1), fakeNoiseKey(2))))
+        assertNull(manager.createGroup("Group", emptyList()))
+        assertNull(manager.createGroup("Group", listOf(fakeNoiseKey(1))))
+    }
+
+    @Test
+    fun `createGroup rejects a non-contact invitee`() {
+        val result = manager.createGroup(
+            "Group",
+            listOf(fakeNoiseKey(1), fakeNoiseKey(2))
+        )
+        assertNull(result)
+    }
+
+    @Test
+    fun `createGroup with 2 contacts creates a 3-member group and pushes bundles by DM`() {
+        val keyA = fakeNoiseKey(0xA)
+        val keyB = fakeNoiseKey(0xB)
+        addMutualFavorite(keyA, "%064x".format(0xA1), "Alice")
+        addMutualFavorite(keyB, "%064x".format(0xB1), "Bob")
+
+        val sent = mutableListOf<Triple<String, String, String>>()
+        manager.dmSender = GroupKeyManager.DmSender { content, toPeerID, nickname, messageId ->
+            sent += Triple(content, toPeerID, nickname)
+            true
+        }
+
+        val record = manager.createGroup("Test Group", listOf(keyA, keyB))
+        assertNotNull(record)
+        record!!
+        assertEquals(3, record.members.size)
+        assertEquals(GroupLifecycle.ACTIVE, record.lifecycleStatus)
+        assertEquals(1L, record.rosterRevision)
+        assertEquals(GroupRole.OWNER, record.members[0].role)
+        assertEquals(1, record.members[0].seq)
+        assertEquals(2, record.members[1].seq)
+        assertEquals(3, record.members[2].seq)
+        assertTrue(record.members.all { it.status == GroupMemberStatus.ACTIVE })
+
+        // The key is stored and the record is persisted in DataManager prefs.
+        assertNotNull(manager.keyBytes(record.groupId, 1))
+        assertNotNull(DataManager(context).loadGroupRecords()[record.groupId])
+
+        // One bundle DM per invitee, addressed by mesh peer ID.
+        assertEquals(2, sent.size)
+        assertTrue(sent.all { it.first.startsWith(GROUP_BUNDLE_DM_PREFIX) })
+        val peerA = ContactIdentityResolver.peerIdForNoiseKeyHex(keyA)
+        val peerB = ContactIdentityResolver.peerIdForNoiseKeyHex(keyB)
+        assertEquals(setOf(peerA, peerB), sent.map { it.second }.toSet())
+
+        // Every pushed bundle verifies against the owner's signing key.
+        val encryption = EncryptionService(context)
+        val ownSigning = manager.ownSigningKeyHex()!!
+        for ((content, _, _) in sent) {
+            val payload = GroupChat.decodeJoinPayload(
+                String(Base64.decode(content.removePrefix(GROUP_BUNDLE_DM_PREFIX), Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+            )
+            assertNotNull(payload)
+            assertTrue(payload!!.bundle.verifySignature(ownSigning) { sig, data, key ->
+                encryption.verifyEd25519Signature(sig, data, key)
+            })
+            assertTrue(payload.snapshot.verifySignature(ownSigning) { sig, data, key ->
+                encryption.verifyEd25519Signature(sig, data, key)
+            })
+        }
+    }
+
+    @Test
+    fun `plain DM content is not a bundle`() {
+        assertFalse(manager.tryConsumeBundle("a".repeat(16), null, "hello"))
+    }
+
+    @Test
+    fun `consumeGroupBundle stores a valid owner-signed bundle and record`() {
+        val ownNoise = manager.ownNoiseKeyHex()!!
+        val ownNostr = manager.ownNostrPubkeyHex()!!
+        val ownSigning = manager.ownSigningKeyHex()!!
+        val encryption = EncryptionService(context)
+
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "From Owner",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownNoise,
+            members = listOf(
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(fakeNoiseKey(0xC), "%064x".format(0xC1), "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        val keyBytes = ByteArray(32) { 9 }
+        val rosterHash = GroupChat.computeRosterHash(record, 1, 1)!!
+        val bundle = GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = 1,
+            keyHex = keyBytes.joinToString("") { "%02x".format(it) },
+            rosterRevision = 1L,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            previousKeyVersion = 0
+        ).withSignature { data -> encryption.signData(data) }!!
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature { data -> encryption.signData(data) }!!
+        val content = GROUP_BUNDLE_DM_PREFIX + Base64.encodeToString(
+            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot)).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+
+        val senderPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(ownNoise)
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+
+        assertEquals("From Owner", manager.getRecord(record.groupId)?.groupName)
+        assertTrue(manager.keyBytes(record.groupId, 1)!!.contentEquals(keyBytes))
+    }
+
+    @Test
+    fun `consumeGroupBundle rejects a bundle whose key was tampered after signing`() {
+        val ownNoise = manager.ownNoiseKeyHex()!!
+        val ownNostr = manager.ownNostrPubkeyHex()!!
+        val ownSigning = manager.ownSigningKeyHex()!!
+        val encryption = EncryptionService(context)
+
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "Tamper Test",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownNoise,
+            members = listOf(
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        val keyBytes = ByteArray(32) { 5 }
+        val rosterHash = GroupChat.computeRosterHash(record, 1, 1)!!
+        val bundle = GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = 1,
+            keyHex = keyBytes.joinToString("") { "%02x".format(it) },
+            rosterRevision = 1L,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            previousKeyVersion = 0
+        ).withSignature { data -> encryption.signData(data) }!!
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature { data -> encryption.signData(data) }!!
+
+        // Flip the key hex after signing: the signature must no longer verify.
+        val tamperedJson = GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
+            .replace(bundle.keyHex, "ff" + bundle.keyHex.drop(2))
+        val content = GROUP_BUNDLE_DM_PREFIX + Base64.encodeToString(
+            tamperedJson.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP
+        )
+
+        val senderPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(ownNoise)
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+        assertNull(manager.getRecord(record.groupId))
+        assertNull(manager.keyBytes(record.groupId, 1))
+    }
+
+    @Test
+    fun `consumeGroupBundle rejects a valid bundle from a non-owner sender`() {
+        val ownNoise = manager.ownNoiseKeyHex()!!
+        val ownNostr = manager.ownNostrPubkeyHex()!!
+        val ownSigning = manager.ownSigningKeyHex()!!
+        val encryption = EncryptionService(context)
+
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "Wrong Sender",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownNoise,
+            members = listOf(
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(fakeNoiseKey(0xD), "%064x".format(0xD1), "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        val keyBytes = ByteArray(32) { 4 }
+        val rosterHash = GroupChat.computeRosterHash(record, 1, 1)!!
+        val bundle = GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = 1,
+            keyHex = keyBytes.joinToString("") { "%02x".format(it) },
+            rosterRevision = 1L,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            previousKeyVersion = 0
+        ).withSignature { data -> encryption.signData(data) }!!
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature { data -> encryption.signData(data) }!!
+        val content = GROUP_BUNDLE_DM_PREFIX + Base64.encodeToString(
+            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot)).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+
+        // The DM arrived from the other member, not the owner.
+        val otherPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xD))
+        assertTrue(manager.tryConsumeBundle(otherPeerId, null, content))
+        assertNull(manager.getRecord(record.groupId))
+        assertNull(manager.keyBytes(record.groupId, 1))
+    }
+}
