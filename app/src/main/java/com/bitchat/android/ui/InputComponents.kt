@@ -726,9 +726,18 @@ fun MessageInput(
                     }
                 }
             } else {
-                // No media in this context, so keep an inert send button rather than
-                // leaving a hole where the action cluster should be.
-                SendButton(isAccented = false, onSend = {}, enabled = false)
+                // No media in this context (group sheet in S1: text only), so
+                // no voice toggle or attach panel — but the send button must
+                // still work when there is text to send. The old code rendered
+                // an inert button here, which left group chats in the sheet
+                // unable to send at all.
+                if (hasText) {
+                    SendButton(isAccented = false, onSend = onSend)
+                } else {
+                    // Keep an inert send button rather than leaving a hole
+                    // where the action cluster should be.
+                    SendButton(isAccented = false, onSend = {}, enabled = false)
+                }
             }
         }
 
