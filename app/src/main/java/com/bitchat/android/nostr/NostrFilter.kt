@@ -1,5 +1,6 @@
 package com.bitchat.android.nostr
 
+import com.bitchat.android.model.GROUP_BROADCAST_KIND
 import com.google.gson.*
 import com.google.gson.annotations.SerializedName
 import java.lang.reflect.Type
@@ -70,6 +71,20 @@ data class NostrFilter(
             )
         }
         
+        /**
+         * Create filter for group-chat broadcast events (kind 1001, confirmed
+         * 2026-12-08) tagged `#d` = groupId. Same 48h lookback as DMs, so an
+         * offline member catches up from relay storage.
+         */
+        fun groupMessages(groupId: String, since: Long? = null, limit: Int = 500): NostrFilter {
+            return NostrFilter(
+                kinds = listOf(GROUP_BROADCAST_KIND),
+                since = since?.let { (it / 1000).toInt() },
+                tagFilters = mapOf("d" to listOf(groupId)),
+                limit = limit
+            )
+        }
+
         /**
          * Create filter for text notes from specific authors
          */

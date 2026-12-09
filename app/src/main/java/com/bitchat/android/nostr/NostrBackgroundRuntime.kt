@@ -7,6 +7,8 @@ import com.bitchat.android.geohash.GeohashNostrPrivacyPolicy
 import com.bitchat.android.geohash.LiveLocationPrivacyGate
 import com.bitchat.android.geohash.LocationChannelManager
 import com.bitchat.android.mesh.PowerManager
+import com.bitchat.android.services.GroupKeyManager
+import com.bitchat.android.services.GroupMessageSender
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,7 @@ object NostrBackgroundRuntime {
     @Volatile private var activeGeohash: String? = null
     @Volatile private var activeGeohashLiveToken: Long? = null
     @Volatile private var conversationGeohash: String? = null
+    private val activeGroupIds = mutableSetOf<String>()
     private lateinit var application: Application
     private lateinit var subscriptions: NostrSubscriptionManager
     private lateinit var locationChannels: LocationChannelManager
@@ -60,6 +63,7 @@ object NostrBackgroundRuntime {
 
         subscriptions.connect()
         subscribeAccountDm()
+        refreshGroupSubscriptions()
         observeSelectedChannel()
         startPresenceScheduler()
     }
@@ -71,6 +75,7 @@ object NostrBackgroundRuntime {
             // Let CLOSE frames be queued before replacing the deterministic IDs.
             delay(100)
             subscribeAccountDm()
+            refreshGroupSubscriptions()
             activeGeohash?.let { geohash ->
                 subscribeSelectedGeohash(geohash, activeGeohashLiveToken)
             }
@@ -105,6 +110,36 @@ object NostrBackgroundRuntime {
             }
         )
         subscribeInviteDm()
+    }
+
+    /**
+     * Group broadcast subscriptions (plan v15, Phase 3): one kind-1001
+     * subscription per group the device belongs to, tagged `#d` = groupId,
+     * with the same 48h lookback as DMs. Re-run whenever the group set
+     * changes (create / add / leave / disband): subscriptions for groups
+     * no longer held are closed, new ones opened. Also retries the durable
+     * group outbox now that the transport is (re)established.
+     */
+    fun refreshGroupSubscriptions() {
+        if (!initialized) return
+        val current = GroupKeyManager.getInstance(application)
+            .groupRecordsFlow.value.keys
+        val removed = activeGroupIds - current
+        removed.forEach { subscriptions.unsubscribe("group-$it") }
+        activeGroupIds.removeAll(removed)
+        val added = current - activeGroupIds
+        added.forEach { groupId ->
+            subscriptions.subscribeGroupMessages(
+                groupId = groupId,
+                sinceMs = System.currentTimeMillis() - 172_800_000L,
+                id = "group-$groupId",
+                handler = { event -> eventProcessor.onGroupMessage(event) }
+            )
+            activeGroupIds += groupId
+        }
+        scope.launch {
+            GroupMessageSender.getInstance(application).retryOutbox()
+        }
     }
 
     /**

@@ -71,6 +71,22 @@ class NostrSubscriptionManager(
         )
     }
 
+    /** Subscribe to one group's broadcast events (kind 1001, `#d` = groupId) on the default relays. */
+    fun subscribeGroupMessages(
+        groupId: String,
+        sinceMs: Long,
+        id: String,
+        handler: (NostrEvent) -> Unit
+    ) {
+        val filter = NostrFilter.groupMessages(groupId, sinceMs)
+        relayManager.subscribe(
+            filter = filter,
+            id = id,
+            handler = handler,
+            owner = owner
+        )
+    }
+
     /** Subscribe to geohash presence heartbeats only (kind 20001) — high-volume, paused in background. */
     fun subscribeGeohashPresence(
         geohash: String,

@@ -3,6 +3,7 @@ package com.bitchat.android.nostr
 import android.app.Application
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.services.AppStateStore
+import com.bitchat.android.services.GroupKeyManager
 import com.bitchat.android.ui.ChatState
 import com.bitchat.android.ui.DataManager
 import com.bitchat.android.ui.MessageManager
@@ -53,6 +54,18 @@ internal class NostrBackgroundEventProcessor(
         dataManager = dataManager,
         addChannelMessage = AppStateStore::addChannelMessage
     )
+    private val groupKeyManager = GroupKeyManager.getInstance(application.applicationContext)
+    private val groupMessageHandler = GroupMessageHandler(
+        keyManager = groupKeyManager,
+        scope = scope,
+        deliverMessage = { message ->
+            privateChatManager.handleIncomingPrivateMessageDurably(
+                message = message,
+                suppressUnread = false,
+                origin = PrivateMessageOrigin.NOSTR
+            )
+        }
+    )
     private val directMessageHandler = NostrDirectMessageHandler(
         application = application,
         state = state,
@@ -90,6 +103,11 @@ internal class NostrBackgroundEventProcessor(
     fun onGeohashMessage(event: NostrEvent, geohash: String) {
         refreshBlockLists()
         geohashMessageHandler.onEvent(event, geohash)
+    }
+
+    fun onGroupMessage(event: NostrEvent) {
+        refreshBlockLists()
+        groupMessageHandler.onEvent(event)
     }
 
     fun onGeohashDm(event: NostrEvent, geohash: String, identity: NostrIdentity) {
