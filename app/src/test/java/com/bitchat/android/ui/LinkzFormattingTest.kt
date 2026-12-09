@@ -1,10 +1,14 @@
 package com.bitchat.android.ui
 
 import com.bitchat.android.ui.linkz.ContactSection
+import com.bitchat.android.ui.linkz.LinkzContact
+import com.bitchat.android.ui.linkz.dedupeLinkzContacts
+import com.bitchat.android.ui.linkz.formatChatTime
 import com.bitchat.android.ui.linkz.groupContactsBySection
 import com.bitchat.android.ui.linkz.groupDefaultName
 import com.bitchat.android.ui.linkz.railTargetIndex
 import com.bitchat.android.ui.linkz.sectionKeyForName
+import com.bitchat.android.ui.linkz.shortFingerprint
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
