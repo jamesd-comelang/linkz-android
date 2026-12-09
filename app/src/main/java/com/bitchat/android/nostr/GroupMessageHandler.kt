@@ -22,10 +22,18 @@ import java.util.concurrent.ConcurrentHashMap
  * Fail-closed at every step: wrong kind, missing/unknown group tag, bad
  * Nostr signature, malformed wire bytes, a control marker (S1 parses and
  * drops control events; S4 applies them), an unknown or retired key
- * version, a sender who is not an active roster member, a failed
- * AES-GCM open, a malformed payload, or a replayed/stale sequence — all
- * drop the event with a log line and deliver nothing. A message under an
+ * version, a sender who is not on the roster at all, a failed AES-GCM
+ * open, a malformed payload, or a replayed/stale sequence — all drop the
+ * event with a log line and deliver nothing. A message under an
  * unknown/retired key version is never decrypted with the wrong key.
+ *
+ * A removed/left member's message is accepted only under the sequence
+ * cutoff the owner recorded at removal (plan §1.4, decided 2026-12-09):
+ * the removal transition carries, per sender, the highest sequence the
+ * owner had observed; a receiver accepts an old-key message from the
+ * removed member at or below that cutoff and drops any above it. The
+ * check needs the sequence, which lives inside the ciphertext, so the
+ * membership check runs after decrypt — not before.
  *
  * Delivery: the decoded [BitchatMessage] is copied with
  * `senderPeerID = groupId` before it reaches
@@ -89,7 +97,6 @@ class GroupMessageHandler(
                         Log.d(TAG, "dropping group message from non-member ${event.pubkey.take(8)}…")
                         return@launch
                     }
-                if (member.status != GroupMemberStatus.ACTIVE) return@launch
                 if (member.noiseKeyHex.equals(keyManager.ownNoiseKeyHex(), ignoreCase = true)) {
                     return@launch
                 }
@@ -102,6 +109,32 @@ class GroupMessageHandler(
                 val payload = GroupMessagePayload.decode(plaintext) ?: return@launch
                 val message = BitchatMessage.fromBinaryPayload(payload.messageBytes)
                     ?: return@launch
+
+                // Membership is checked after decrypt: the sequence the
+                // cutoff rule needs lives inside the ciphertext.
+                if (member.status != GroupMemberStatus.ACTIVE) {
+                    // Sequence cutoff (plan §1.4, decided 2026-12-09): the
+                    // removal transition carries, per sender, the highest
+                    // sequence the owner had observed; accept an old-key
+                    // message from the removed member at or below that
+                    // cutoff, drop any above it. A member with no recorded
+                    // cutoff was never removed through the owner (or the
+                    // local record predates the cutoff) — drop.
+                    //
+                    // Residual hole, stated honestly: a sequence at or
+                    // below the cutoff that the owner never saw can be
+                    // forged post-removal, because the removed member
+                    // still holds the old key and can stamp anything at
+                    // or below the cutoff. That hole is accepted — the
+                    // removed member still cannot read anything under
+                    // the new key, and the alternative (drop everything)
+                    // loses legitimate late messages the owner had seen.
+                    val cutoff = record.removalCutoffFor(member.noiseKeyHex)
+                    if (cutoff == null || payload.sequenceNumber > cutoff) {
+                        Log.d(TAG, "dropping group message from removed member ${member.noiseKeyHex.take(8)}… seq ${payload.sequenceNumber} above cutoff $cutoff")
+                        return@launch
+                    }
+                }
 
                 val tracker = trackers.getOrPut(groupId) { GroupReplayTracker() }
                 if (restoredGroups.add(groupId)) {

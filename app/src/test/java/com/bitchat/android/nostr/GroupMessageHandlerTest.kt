@@ -102,7 +102,8 @@ class GroupMessageHandlerTest {
         sequence: Long,
         content: String,
         keyVersion: Int = 1,
-        marker: Byte = GROUP_MESSAGE_MARKER
+        marker: Byte = GROUP_MESSAGE_MARKER,
+        key: ByteArray = keyBytes
     ): ByteArray {
         val message = BitchatMessage(
             sender = "Bob",
@@ -113,7 +114,7 @@ class GroupMessageHandlerTest {
         )
         val payload = GroupMessagePayload.encode(sequence, message.toBinaryPayload()!!)!!
         return GroupChat.sealEnvelope(
-            marker, keyBytes, GroupChat.freshNonce(), groupId, senderNoiseKeyHex, keyVersion, payload
+            marker, key, GroupChat.freshNonce(), groupId, senderNoiseKeyHex, keyVersion, payload
         )!!
     }
 
@@ -225,5 +226,138 @@ class GroupMessageHandlerTest {
         handler.onEvent(buildEvent(realIdentity, record.groupId, wire))
 
         assertTrue(delivered.isEmpty())
+    }
+
+    // MARK: - S2: sequence cutoff and key-version gating
+
+    /**
+     * A group after the owner removed the sender: the key rotated to v2
+     * (v1 still retained), the sender is a REMOVED tombstone, and the
+     * cutoff is the highest sequence the owner had observed from them.
+     */
+    private fun buildRemovedGroup(cutoff: Long): GroupRecord {
+        val record = buildGroup()
+        val removed = record.copy(
+            members = record.members.map { member ->
+                if (member.noiseKeyHex == senderNoise) member.copy(status = GroupMemberStatus.REMOVED)
+                else member
+            },
+            removalCutoffs = mapOf(senderNoise to cutoff),
+            rosterRevision = 2L
+        )
+        keyManager.storeKeyVersion(record.groupId, 2, ByteArray(32) { 4 }, 2L)
+        keyManager.saveRecord(removed)
+        return removed
+    }
+
+    @Test
+    fun `removed member message at the cutoff is delivered`() {
+        val record = buildRemovedGroup(cutoff = 5L)
+        val wire = sealMessage(record.groupId, senderNoise, 5L, "late but seen")
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, wire))
+
+        assertEquals(1, delivered.size)
+        assertEquals("late but seen", delivered[0].content)
+    }
+
+    @Test
+    fun `removed member message above the cutoff is dropped`() {
+        val record = buildRemovedGroup(cutoff = 5L)
+        val wire = sealMessage(record.groupId, senderNoise, 6L, "forged after removal")
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, wire))
+
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test
+    fun `removed member with no recorded cutoff is dropped`() {
+        val record = buildGroup()
+        val removed = record.copy(
+            members = record.members.map { member ->
+                if (member.noiseKeyHex == senderNoise) member.copy(status = GroupMemberStatus.REMOVED)
+                else member
+            },
+            rosterRevision = 2L
+        )
+        keyManager.storeKeyVersion(record.groupId, 2, ByteArray(32) { 4 }, 2L)
+        keyManager.saveRecord(removed)
+        val wire = sealMessage(record.groupId, senderNoise, 1L, "no cutoff on file")
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, wire))
+
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test
+    fun `sequence cutoff is scoped per sender`() {
+        val secondNoise = "d".repeat(64)
+        val secondIdentity = NostrIdentity.generate()
+        val record = buildGroup()
+        val removed = record.copy(
+            members = record.members + GroupMember(
+                secondNoise, secondIdentity.publicKeyHex, "", GroupRole.MEMBER,
+                GroupMemberStatus.REMOVED, 1000L, 3
+            ),
+            removalCutoffs = mapOf(senderNoise to 5L, secondNoise to 2L),
+            rosterRevision = 2L
+        )
+        // The first sender is removed too.
+        val removedBoth = removed.copy(
+            members = removed.members.map { member ->
+                if (member.noiseKeyHex == senderNoise) member.copy(status = GroupMemberStatus.REMOVED)
+                else member
+            }
+        )
+        keyManager.storeKeyVersion(record.groupId, 2, ByteArray(32) { 4 }, 2L)
+        keyManager.saveRecord(removedBoth)
+
+        // First sender at their cutoff: delivered.
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, sealMessage(record.groupId, senderNoise, 5L, "first at cutoff")))
+        // Second sender above their cutoff: dropped.
+        handler.onEvent(buildEvent(secondIdentity, record.groupId, sealMessage(record.groupId, secondNoise, 3L, "second above cutoff")))
+        // Second sender at their cutoff: delivered.
+        handler.onEvent(buildEvent(secondIdentity, record.groupId, sealMessage(record.groupId, secondNoise, 2L, "second at cutoff")))
+
+        assertEquals(2, delivered.size)
+        assertEquals("first at cutoff", delivered[0].content)
+        assertEquals("second at cutoff", delivered[1].content)
+    }
+
+    @Test
+    fun `new member reads new messages but not old ones`() {
+        // This device joined at v2: it holds only the v2 key, never v1.
+        val ownNoise = keyManager.ownNoiseKeyHex()!!
+        val ownNostr = keyManager.ownNostrPubkeyHex()!!
+        val ownSigning = keyManager.ownSigningKeyHex()!!
+        val ownerNoise = "f".repeat(64)
+        val ownerIdentity = NostrIdentity.generate()
+        val keyV2 = ByteArray(32) { 8 }
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "Joined Late",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownerNoise,
+            members = listOf(
+                GroupMember(ownerNoise, ownerIdentity.publicKeyHex, "", GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(senderNoise, senderIdentity.publicKeyHex, "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2),
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 2000L, 3)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 2L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        keyManager.storeKeyVersion(record.groupId, 2, keyV2, 2L)
+        keyManager.saveRecord(record)
+
+        // A v1 message predates the join: no v1 key, dropped.
+        val oldWire = sealMessage(record.groupId, senderNoise, 1L, "before you joined", keyVersion = 1)
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, oldWire))
+        assertTrue(delivered.isEmpty())
+
+        // A v2 message: decrypts under the joined key, delivered.
+        val newWire = sealMessage(record.groupId, senderNoise, 1L, "after you joined", keyVersion = 2, key = keyV2)
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, newWire))
+        assertEquals(1, delivered.size)
+        assertEquals("after you joined", delivered[0].content)
     }
 }
