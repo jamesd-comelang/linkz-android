@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.model.GROUP_BUNDLE_DM_PREFIX
+import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
 import com.bitchat.android.model.GroupChat
 import com.bitchat.android.model.GroupControlEvent
 import com.bitchat.android.model.GroupKeyBundle
@@ -14,6 +15,7 @@ import com.bitchat.android.model.GroupMember
 import com.bitchat.android.model.GroupMemberStatus
 import com.bitchat.android.model.GroupOutboxEntry
 import com.bitchat.android.model.GroupRecord
+import com.bitchat.android.model.GroupRemovalNotice
 import com.bitchat.android.model.GroupRole
 import com.bitchat.android.model.GroupJoinPayload
 import com.bitchat.android.ui.DataManager
@@ -380,5 +382,250 @@ class GroupKeyManagerTest {
         assertTrue(manager.tryConsumeBundle(otherPeerId, null, content))
         assertNull(manager.getRecord(record.groupId))
         assertNull(manager.keyBytes(record.groupId, 1))
+    }
+
+    // MARK: - S2: add / remove members
+
+    private fun createGroupWithAB(
+        sent: MutableList<Triple<String, String, String>>,
+        posted: MutableList<GroupControlEvent>
+    ): GroupRecord {
+        val keyA = fakeNoiseKey(0xA)
+        val keyB = fakeNoiseKey(0xB)
+        addMutualFavorite(keyA, "%064x".format(0xA1), "Alice")
+        addMutualFavorite(keyB, "%064x".format(0xB1), "Bob")
+        manager.dmSender = GroupKeyManager.DmSender { content, toPeerID, nickname, messageId ->
+            sent += Triple(content, toPeerID, nickname)
+            true
+        }
+        manager.controlEventPoster = { event ->
+            posted += event
+            true
+        }
+        return manager.createGroup("Test Group", listOf(keyA, keyB))!!
+    }
+
+    @Test
+    fun `addMember adds a contact, rotates the key, and posts a roster delta`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyC = fakeNoiseKey(0xC)
+        addMutualFavorite(keyC, "%064x".format(0xC1), "Carol")
+        sent.clear()
+        posted.clear()
+
+        val updated = manager.addMember(record.groupId, keyC)
+        assertNotNull(updated)
+        updated!!
+        assertEquals(4, updated.members.size)
+        assertEquals(2L, updated.rosterRevision)
+        assertEquals(1L, updated.controlSequence)
+        val carol = updated.memberForNoiseKey(keyC)!!
+        assertEquals(GroupMemberStatus.ACTIVE, carol.status)
+        assertEquals(4, carol.seq)
+        assertTrue(updated.removalCutoffs.isEmpty())
+
+        // The key rotated: v2 stored, v1 still retained.
+        assertNotNull(manager.keyBytes(record.groupId, 2))
+        assertNotNull(manager.keyBytes(record.groupId, 1))
+        assertEquals(setOf(1, 2), manager.retainedKeyVersions(record.groupId))
+
+        // One bundle DM per active member except the owner: A, B, and C.
+        assertEquals(3, sent.size)
+        assertTrue(sent.all { it.first.startsWith(GROUP_BUNDLE_DM_PREFIX) })
+        val peerA = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xA))
+        val peerB = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xB))
+        val peerC = ContactIdentityResolver.peerIdForNoiseKeyHex(keyC)
+        assertEquals(setOf(peerA, peerB, peerC), sent.map { it.second }.toSet())
+        // The pushed bundle is v2 and matches the new roster hash.
+        for ((content, _, _) in sent) {
+            val payload = GroupChat.decodeJoinPayload(
+                String(Base64.decode(content.removePrefix(GROUP_BUNDLE_DM_PREFIX), Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+            )!!
+            assertEquals(2, payload.bundle.keyVersion)
+            assertEquals(GroupChat.computeRosterHash(updated, 1, 2), payload.bundle.rosterHash)
+        }
+
+        // One roster-delta control event, v2, naming only the new member.
+        assertEquals(1, posted.size)
+        val event = posted[0]
+        assertEquals(GroupControlEvent.ACTION_ROSTER_DELTA, event.action)
+        assertEquals(2L, event.rosterRevision)
+        assertEquals(2, event.currentKeyVersion)
+        val delta = GroupChat.decodeRosterDelta(event.deltaJson)!!
+        assertEquals(listOf(keyC), delta.added.map { it.noiseKeyHex })
+        assertTrue(delta.removed.isEmpty())
+        // The delta signature verifies against the owner's signing key.
+        val encryption = EncryptionService(context)
+        assertTrue(event.verifySignature(manager.ownSigningKeyHex()!!) { sig, data, key ->
+            encryption.verifyEd25519Signature(sig, data, key)
+        })
+    }
+
+    @Test
+    fun `addMember rejects a non-contact, an existing member, and a non-owner caller`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+
+        // Not a contact.
+        assertNull(manager.addMember(record.groupId, fakeNoiseKey(0xE)))
+        // Already on the roster.
+        assertNull(manager.addMember(record.groupId, fakeNoiseKey(0xA)))
+        // The owner cannot add themself.
+        assertNull(manager.addMember(record.groupId, manager.ownNoiseKeyHex()!!))
+        // Nothing rotated and nothing was sent.
+        assertEquals(1L, manager.getRecord(record.groupId)!!.rosterRevision)
+        assertEquals(setOf(1), manager.retainedKeyVersions(record.groupId))
+    }
+
+    @Test
+    fun `removeMember rotates the key, tombstones the member, and sends a signed removal notice`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyB = fakeNoiseKey(0xB)
+        // The owner had observed 5 sequences from B under v1: the cutoff.
+        DataManager(context).saveGroupHighestSequences(
+            mapOf(GroupKeyManager.replayPersistenceKey(record.groupId, keyB, 1) to 5L)
+        )
+        sent.clear()
+        posted.clear()
+
+        val updated = manager.removeMember(record.groupId, keyB)
+        assertNotNull(updated)
+        updated!!
+        assertEquals(2L, updated.rosterRevision)
+        assertEquals(1L, updated.controlSequence)
+        val bob = updated.memberForNoiseKey(keyB)!!
+        assertEquals(GroupMemberStatus.REMOVED, bob.status)
+        assertEquals(5L, updated.removalCutoffFor(keyB))
+        assertEquals(mapOf(keyB to 5L), updated.removalCutoffs)
+
+        // The key rotated: v2 stored, v1 still retained.
+        assertNotNull(manager.keyBytes(record.groupId, 2))
+        assertNotNull(manager.keyBytes(record.groupId, 1))
+
+        // Bundle DM to the remaining member A only; the removal notice to B.
+        val bundles = sent.filter { it.first.startsWith(GROUP_BUNDLE_DM_PREFIX) }
+        val notices = sent.filter { it.first.startsWith(GROUP_REMOVAL_DM_PREFIX) }
+        assertEquals(1, bundles.size)
+        assertEquals(
+            ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xA)),
+            bundles[0].second
+        )
+        assertEquals(1, notices.size)
+        assertEquals(
+            ContactIdentityResolver.peerIdForNoiseKeyHex(keyB),
+            notices[0].second
+        )
+        // The notice decodes and its signature verifies against the owner.
+        val notice = GroupChat.decodeRemovalNotice(
+            String(
+                Base64.decode(
+                    notices[0].first.removePrefix(GROUP_REMOVAL_DM_PREFIX),
+                    Base64.URL_SAFE or Base64.NO_WRAP
+                ),
+                Charsets.UTF_8
+            )
+        )!!
+        assertEquals(record.groupId, notice.groupId)
+        assertEquals(2L, notice.rosterRevision)
+        assertEquals(manager.ownNoiseKeyHex(), notice.ownerIdentity)
+        val encryption = EncryptionService(context)
+        assertTrue(notice.verifySignature(manager.ownSigningKeyHex()!!) { sig, data, key ->
+            encryption.verifyEd25519Signature(sig, data, key)
+        })
+
+        // One `remove` control event, v2, carrying the cutoff.
+        assertEquals(1, posted.size)
+        val event = posted[0]
+        assertEquals(GroupControlEvent.ACTION_REMOVE, event.action)
+        assertEquals(2L, event.rosterRevision)
+        assertEquals(2, event.currentKeyVersion)
+        val delta = GroupChat.decodeRosterDelta(event.deltaJson)!!
+        assertTrue(delta.added.isEmpty())
+        assertEquals(1, delta.removed.size)
+        assertEquals(keyB, delta.removed[0].noiseKeyHex)
+        assertEquals(5L, delta.removed[0].cutoffSequence)
+    }
+
+    @Test
+    fun `removeMember rejects the owner, a non-member, and an already-removed member`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+
+        assertNull(manager.removeMember(record.groupId, manager.ownNoiseKeyHex()!!))
+        assertNull(manager.removeMember(record.groupId, fakeNoiseKey(0x9)))
+        assertNotNull(manager.removeMember(record.groupId, fakeNoiseKey(0xB)))
+        assertNull(manager.removeMember(record.groupId, fakeNoiseKey(0xB)))
+        assertEquals(2L, manager.getRecord(record.groupId)!!.rosterRevision)
+    }
+
+    @Test
+    fun `addCandidates lists only contacts not already on the roster`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyC = fakeNoiseKey(0xC)
+        val keyD = fakeNoiseKey(0xD)
+        addMutualFavorite(keyC, "%064x".format(0xC1), "Carol")
+        addMutualFavorite(keyD, "%064x".format(0xD1), "Dave")
+
+        val before = manager.addCandidates(record.groupId).map { it.noiseKeyHex }.toSet()
+        assertEquals(setOf(keyC, keyD), before)
+
+        manager.addMember(record.groupId, keyC)
+        val after = manager.addCandidates(record.groupId).map { it.noiseKeyHex }.toSet()
+        assertEquals(setOf(keyD), after)
+    }
+
+    @Test
+    fun `consumeRemovalNotice deletes the group only for a valid owner-signed notice`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyB = fakeNoiseKey(0xB)
+        manager.removeMember(record.groupId, keyB)
+        val noticeContent = sent.first { it.first.startsWith(GROUP_REMOVAL_DM_PREFIX) }.first
+        val ownerPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(manager.ownNoiseKeyHex()!!)
+        val otherPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xA))
+        val encryption = EncryptionService(context)
+
+        // Tampered notice: consumed (never rendered) but the group stays.
+        val tampered = noticeContent.dropLast(4) + "AAAA"
+        assertTrue(manager.tryConsumeRemovalNotice(ownerPeerId, null, tampered))
+        assertNotNull(manager.getRecord(record.groupId))
+
+        // Valid notice from a non-owner sender: consumed, group stays.
+        assertTrue(manager.tryConsumeRemovalNotice(otherPeerId, null, noticeContent))
+        assertNotNull(manager.getRecord(record.groupId))
+
+        // Validly signed notice for an unknown group: consumed, nothing deleted.
+        val unknown = GroupRemovalNotice(
+            groupId = GroupChat.generateGroupId(),
+            rosterRevision = 9L,
+            ownerIdentity = manager.ownNoiseKeyHex()!!
+        ).withSignature { data -> encryption.signData(data) }!!
+        val unknownContent = GROUP_REMOVAL_DM_PREFIX + Base64.encodeToString(
+            GroupChat.encodeRemovalNotice(unknown).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        assertTrue(manager.tryConsumeRemovalNotice(ownerPeerId, null, unknownContent))
+        assertNotNull(manager.getRecord(record.groupId))
+
+        // Plain DM content is not a notice.
+        assertFalse(manager.tryConsumeRemovalNotice(ownerPeerId, null, "hello"))
+
+        // The valid notice, from the owner: the group is deleted locally.
+        // (In production the notice is consumed by the removed member, not
+        // the owner; the consumer logic is identical — this test drives it
+        // through the owner's own manager.)
+        assertTrue(manager.tryConsumeRemovalNotice(ownerPeerId, null, noticeContent))
+        assertNull(manager.getRecord(record.groupId))
+        assertNull(manager.keyBytes(record.groupId, 1))
+        assertNull(manager.keyBytes(record.groupId, 2))
     }
 }

@@ -14,12 +14,18 @@ import com.bitchat.android.model.GroupMember
 import com.bitchat.android.model.GroupMemberStatus
 import com.bitchat.android.model.GroupOutboxEntry
 import com.bitchat.android.model.GroupRecord
+import com.bitchat.android.model.GroupRemovalNotice
+import com.bitchat.android.model.GroupRemovalNoticeConsumer
 import com.bitchat.android.model.GroupRole
+import com.bitchat.android.model.GroupRosterDelta
+import com.bitchat.android.model.GroupRemovedEntry
 import com.bitchat.android.model.GROUP_BUNDLE_DM_PREFIX
 import com.bitchat.android.model.GROUP_KEY_BYTES
+import com.bitchat.android.model.GROUP_MAX_MEMBERS
 import com.bitchat.android.model.GROUP_MIN_INVITEES
 import com.bitchat.android.model.GROUP_NAME_MAX_CHARS
 import com.bitchat.android.model.GROUP_PROTOCOL_VERSION
+import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
 import com.bitchat.android.model.GroupBundleConsumer
 import com.bitchat.android.model.GroupJoinPayload
 import com.bitchat.android.nostr.NostrIdentityBridge
@@ -60,10 +66,17 @@ import kotlinx.coroutines.flow.asStateFlow
  * - Sent means the DM send call succeeded, not a relay OK: main has no
  *   relay-ACK (unmerged `linkz/relay-ack` branch). The bundle push does
  *   not retry; a failed push is logged and the owner can re-add later.
+ *
+ * S2 adds: owner add/remove of members (instant-add, contacts only),
+ * key rotation on every membership change, the owner-signed removal
+ * notice by DM, and the sequence cutoff for removed members (plan §1.4,
+ * decided 2026-12-09). Control events are broadcast by the poster the UI
+ * layer wires in ([controlEventPoster]); receivers still learn the roster
+ * from the bundle+snapshot DM — applying broadcast control events is S4.
  */
 class GroupKeyManager private constructor(
     private val appContext: Context
-) : GroupBundleConsumer {
+) : GroupBundleConsumer, GroupRemovalNoticeConsumer {
 
     companion object {
         private const val TAG = "GroupKey"
@@ -99,6 +112,16 @@ class GroupKeyManager private constructor(
     }
 
     var dmSender: DmSender? = null
+
+    /**
+     * Posts one signed control event (roster delta / remove) to the group
+     * broadcast. Set by the UI layer (ChatViewModel) from
+     * `GroupMessageSender.postControlEvent`; returns false when the post
+     * failed. Null until wired: the delta is not broadcast, only logged —
+     * members still learn the roster from the bundle+snapshot DM, and
+     * applying broadcast control events is S4.
+     */
+    var controlEventPoster: ((GroupControlEvent) -> Boolean)? = null
 
     private val dataManager = DataManager(appContext)
     private val identityStore = SecureIdentityStateManager(appContext)
@@ -415,6 +438,311 @@ class GroupKeyManager private constructor(
         }
     }
 
+    // MARK: - Add / remove members (S2; instant-add, contacts only, plan v13/v14)
+
+    /** One contact the owner may add: a mutual favorite with a Nostr pubkey, not already on the roster. */
+    data class AddCandidate(val noiseKeyHex: String, val displayName: String)
+
+    /**
+     * Contacts the owner may add to [groupId]: mutual favorites with a
+     * known Nostr pubkey, excluding anyone already on the roster in any
+     * status (a removed member is never re-authorized) and the owner.
+     * Sorted by display name. Never throws.
+     */
+    fun addCandidates(groupId: String): List<AddCandidate> {
+        val record = getRecord(groupId) ?: return emptyList()
+        return try {
+            FavoritesPersistenceService.shared.getMutualFavorites()
+                .filter { it.peerNostrPublicKey != null }
+                .map { rel -> ContactIdentityResolver.noiseKeyHex(rel.peerNoisePublicKey) to rel }
+                .filter { (noiseHex, _) -> record.memberForNoiseKey(noiseHex) == null }
+                .map { (noiseHex, rel) ->
+                    AddCandidate(
+                        noiseHex,
+                        rel.peerNickname.takeIf { it.isNotBlank() } ?: noiseHex.take(8)
+                    )
+                }
+                .sortedBy { it.displayName.lowercase() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Owner adds a contact as a member — in immediately, no accept step
+     * (instant-add, plan v14). Requires: this device is the owner, the
+     * group is active, the contact is a mutual favorite with a Nostr
+     * pubkey, the contact is not already on the roster in any status, and
+     * the group is below the 500-member cap. Returns the new record, or
+     * null when validation, signing, or hashing fails.
+     *
+     * The add is atomic with the key rotation + roster publish in one
+     * rosterRevision bump: the key rotates (a new member only ever holds
+     * keys from their join onward), the bundle + signed snapshot go by DM
+     * to every active member including the new one, and the roster-delta
+     * control event is broadcast under the new key.
+     */
+    fun addMember(groupId: String, contactNoiseKeyHex: String): GroupRecord? {
+        val record = getRecord(groupId) ?: run {
+            Log.w(TAG, "addMember: unknown group ${groupId.take(16)}…")
+            return null
+        }
+        if (!isOwner(record)) {
+            Log.w(TAG, "addMember: only the owner can add members")
+            return null
+        }
+        if (record.lifecycleStatus != GroupLifecycle.ACTIVE) {
+            Log.w(TAG, "addMember: group is not active")
+            return null
+        }
+        val contact = contactNoiseKeyHex.trim().lowercase()
+        if (record.memberForNoiseKey(contact) != null) {
+            Log.w(TAG, "addMember: ${contact.take(8)}… is already on the roster")
+            return null
+        }
+        if (record.members.size >= GROUP_MAX_MEMBERS) {
+            Log.w(TAG, "addMember: group is at the 500-member cap")
+            return null
+        }
+        if (!isContact(contact)) {
+            Log.w(TAG, "addMember: ${contact.take(8)}… is not a contact")
+            return null
+        }
+        val contactNostr = contactNostrPubkeyHex(contact) ?: run {
+            Log.w(TAG, "addMember: ${contact.take(8)}… has no Nostr pubkey")
+            return null
+        }
+        val newMember = GroupMember(
+            noiseKeyHex = contact,
+            nostrPubkeyHex = contactNostr,
+            // Ed25519 signing key unknown until the fromSigningKey binding
+            // exists (still [his call], S5). Empty means unknown.
+            ed25519SigningKeyHex = "",
+            role = GroupRole.MEMBER,
+            status = GroupMemberStatus.ACTIVE,
+            joinedAt = System.currentTimeMillis(),
+            seq = (record.members.maxOfOrNull { it.seq } ?: 0) + 1
+        )
+        val newRecord = record.copy(
+            members = record.members + newMember,
+            rosterRevision = record.rosterRevision + 1,
+            controlSequence = record.controlSequence + 1
+        )
+        return publishMembershipChange(
+            oldRecord = record,
+            newRecord = newRecord,
+            delta = GroupRosterDelta(added = listOf(newMember)),
+            removalNoticeTarget = null
+        )
+    }
+
+    /**
+     * Owner removes an active member. Requires: this device is the owner,
+     * the target is an active member, and the target is not the owner.
+     * Returns the new record, or null when validation, signing, or hashing
+     * fails.
+     *
+     * The removal is atomic with the key rotation + roster publish in one
+     * rosterRevision bump: the key rotates (the removed member never
+     * receives the new key), the bundle + signed snapshot go by DM to the
+     * remaining active members, the owner-signed removal notice goes by DM
+     * to the removed member, and the `remove` control event — carrying the
+     * sequence cutoff, the highest per-sender sequence the owner had
+     * observed from the removed member under the version being retired —
+     * is broadcast under the new key.
+     */
+    fun removeMember(groupId: String, targetNoiseKeyHex: String): GroupRecord? {
+        val record = getRecord(groupId) ?: run {
+            Log.w(TAG, "removeMember: unknown group ${groupId.take(16)}…")
+            return null
+        }
+        if (!isOwner(record)) {
+            Log.w(TAG, "removeMember: only the owner can remove members")
+            return null
+        }
+        val target = targetNoiseKeyHex.trim().lowercase()
+        val targetEntry = record.memberForNoiseKey(target) ?: run {
+            Log.w(TAG, "removeMember: ${target.take(8)}… is not on the roster")
+            return null
+        }
+        if (targetEntry.status != GroupMemberStatus.ACTIVE) {
+            Log.w(TAG, "removeMember: ${target.take(8)}… is not an active member")
+            return null
+        }
+        if (target.equals(record.ownerNoiseKeyHex, ignoreCase = true)) {
+            Log.w(TAG, "removeMember: the owner cannot remove themself")
+            return null
+        }
+        val currentVersion = retainedKeyVersions(groupId).maxOrNull() ?: run {
+            Log.w(TAG, "removeMember: no key for ${groupId.take(16)}…")
+            return null
+        }
+        // The cutoff is the highest sequence this device had observed from
+        // the removed member under the version being retired (0 when the
+        // member never sent anything). The owner's replay state is the
+        // source of truth — a sequence the owner never saw is, by
+        // definition, below any cutoff the owner records (see the residual
+        // hole in the handler's cutoff comment).
+        val cutoff = loadHighestSequences()[replayPersistenceKey(groupId, target, currentVersion)] ?: 0L
+        val newMembers = record.members.map { member ->
+            if (member.noiseKeyHex.equals(target, ignoreCase = true)) {
+                member.copy(status = GroupMemberStatus.REMOVED)
+            } else {
+                member
+            }
+        }
+        val newRecord = record.copy(
+            members = newMembers,
+            removalCutoffs = record.removalCutoffs + (target to cutoff),
+            rosterRevision = record.rosterRevision + 1,
+            controlSequence = record.controlSequence + 1
+        )
+        return publishMembershipChange(
+            oldRecord = record,
+            newRecord = newRecord,
+            delta = GroupRosterDelta(removed = listOf(GroupRemovedEntry(target, cutoff))),
+            removalNoticeTarget = targetEntry
+        )
+    }
+
+    /** True when this device is the record's owner. */
+    private fun isOwner(record: GroupRecord): Boolean {
+        val ownNoise = ownNoiseKeyHex() ?: return false
+        return record.ownerNoiseKeyHex.equals(ownNoise, ignoreCase = true)
+    }
+
+    /**
+     * The rotation activation sequence shared by add and remove (plan
+     * §1.1): create the new key → sign the bundle, snapshot, and delta →
+     * push the bundle + snapshot by DM → send the removal notice (remove
+     * only) → publish the signed transition under the new key. The owner
+     * publishes after the push attempts complete and never blocks on
+     * confirmed receipt from every member.
+     *
+     * `ownerEpoch` is 1: epochs change only on transfer/succession (S6).
+     * The delta action is `remove` for a removal, `roster_delta` for an add.
+     */
+    private fun publishMembershipChange(
+        oldRecord: GroupRecord,
+        newRecord: GroupRecord,
+        delta: GroupRosterDelta,
+        removalNoticeTarget: GroupMember?
+    ): GroupRecord? {
+        val ownNoise = ownNoiseKeyHex() ?: return null
+        val currentVersion = retainedKeyVersions(oldRecord.groupId).maxOrNull() ?: run {
+            Log.w(TAG, "publishMembershipChange: no key for ${oldRecord.groupId.take(16)}…")
+            return null
+        }
+        val newVersion = currentVersion + 1
+        val newKeyBytes = ByteArray(GROUP_KEY_BYTES).also { SecureRandom().nextBytes(it) }
+        val previousHash = GroupChat.computeRosterHash(oldRecord, 1, currentVersion) ?: run {
+            Log.w(TAG, "publishMembershipChange: previous roster hash failed")
+            return null
+        }
+        val resultingHash = GroupChat.computeRosterHash(newRecord, 1, newVersion) ?: run {
+            Log.w(TAG, "publishMembershipChange: resulting roster hash failed")
+            return null
+        }
+        val bundle = GroupKeyBundle(
+            groupId = newRecord.groupId,
+            keyVersion = newVersion,
+            keyHex = newKeyBytes.hexEncodedString().lowercase(),
+            rosterRevision = newRecord.rosterRevision,
+            rosterHash = resultingHash,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            previousKeyVersion = currentVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION
+        ).withSignature { data -> encryptionService.signData(data) } ?: run {
+            Log.w(TAG, "publishMembershipChange: bundle signing failed")
+            return null
+        }
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = newRecord.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = newRecord.rosterRevision,
+            controlSequence = newRecord.controlSequence,
+            previousRosterHash = previousHash,
+            resultingRosterHash = resultingHash,
+            currentKeyVersion = newVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = GroupChat.encodeRecord(newRecord)
+        ).withSignature { data -> encryptionService.signData(data) } ?: run {
+            Log.w(TAG, "publishMembershipChange: snapshot signing failed")
+            return null
+        }
+        val deltaEvent = GroupControlEvent(
+            action = if (removalNoticeTarget != null) GroupControlEvent.ACTION_REMOVE else GroupControlEvent.ACTION_ROSTER_DELTA,
+            groupId = newRecord.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = newRecord.rosterRevision,
+            controlSequence = newRecord.controlSequence,
+            previousRosterHash = previousHash,
+            resultingRosterHash = resultingHash,
+            currentKeyVersion = newVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = GroupChat.encodeRosterDelta(delta)
+        ).withSignature { data -> encryptionService.signData(data) } ?: run {
+            Log.w(TAG, "publishMembershipChange: delta signing failed")
+            return null
+        }
+
+        storeKeyVersion(newRecord.groupId, newVersion, newKeyBytes, newRecord.rosterRevision)
+        saveRecord(newRecord)
+        pushBundleToMembers(newRecord, bundle, snapshot)
+        if (removalNoticeTarget != null) sendRemovalNotice(newRecord, removalNoticeTarget)
+        val poster = controlEventPoster
+        if (poster == null) {
+            Log.w(TAG, "publishMembershipChange: no control-event poster; delta not broadcast (S4 applies it)")
+        } else if (!poster(deltaEvent)) {
+            Log.w(TAG, "publishMembershipChange: control-event post failed")
+        }
+        Log.d(TAG, "publishMembershipChange: ${newRecord.groupId.take(16)}… rev ${newRecord.rosterRevision} v$newVersion")
+        return newRecord
+    }
+
+    /**
+     * The owner-signed removal notice to the removed member, by DM (plan
+     * §1.5). The transition is encrypted under the new key the removed
+     * member never receives, so this notice is the only way they learn of
+     * the removal. A failed send is logged, not retried — the cryptographic
+     * removal (no new key) holds regardless; the notice is the UX, not the
+     * enforcement.
+     */
+    private fun sendRemovalNotice(record: GroupRecord, target: GroupMember) {
+        val sender = dmSender ?: run {
+            Log.w(TAG, "sendRemovalNotice: no DmSender; notice not sent")
+            return
+        }
+        val notice = GroupRemovalNotice(
+            groupId = record.groupId,
+            rosterRevision = record.rosterRevision,
+            ownerIdentity = record.ownerNoiseKeyHex
+        ).withSignature { data -> encryptionService.signData(data) } ?: run {
+            Log.w(TAG, "sendRemovalNotice: signing failed")
+            return
+        }
+        val content = GROUP_REMOVAL_DM_PREFIX + Base64.encodeToString(
+            GroupChat.encodeRemovalNotice(notice).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(target.noiseKeyHex) ?: run {
+            Log.w(TAG, "sendRemovalNotice: no peer ID for target")
+            return
+        }
+        val nickname = contactNickname(target.noiseKeyHex) ?: ""
+        val sent = try {
+            sender.send(content, peerId, nickname, UUID.randomUUID().toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "sendRemovalNotice: send to ${peerId.take(8)}… threw: ${e.message}")
+            false
+        }
+        if (!sent) Log.w(TAG, "sendRemovalNotice: DM to ${peerId.take(8)}… was dropped (no route)")
+    }
+
     // MARK: - Consume a bundle DM (GroupBundleConsumer)
 
     /**
@@ -517,6 +845,105 @@ class GroupKeyManager private constructor(
         saveRecord(record)
         Log.d(TAG, "consumeBundle: stored ${record.groupId.take(16)}… v${bundle.keyVersion} rev ${record.rosterRevision}")
         return true
+    }
+
+    // MARK: - Consume a removal notice DM (GroupRemovalNoticeConsumer)
+
+    /**
+     * A removal-notice DM is consumed (returns true) whenever its content
+     * carries the removal prefix — valid or not — so it never reaches the
+     * DM transcript. Verification is fail-closed: any check failing drops
+     * the notice with a log line and the group stays.
+     *
+     * Checks: the group is known, the authenticated DM sender is the
+     * record's owner, the notice's owner identity matches, the signature
+     * verifies against the owner entry's Ed25519 key, and the notice is
+     * not stale (its rosterRevision is at least the local record's). The
+     * owner entry's signing key comes from the local record the owner
+     * pushed to us — a notice for a group we never joined is ignored.
+     * On success the group is deleted locally: record, keys, transcript,
+     * and queued outbox entries.
+     */
+    override fun tryConsumeRemovalNotice(
+        senderPeerID: String?,
+        senderNostrPubkeyHex: String?,
+        content: String
+    ): Boolean {
+        if (!content.startsWith(GROUP_REMOVAL_DM_PREFIX)) return false
+        val notice = try {
+            val encoded = content.removePrefix(GROUP_REMOVAL_DM_PREFIX)
+            val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)
+            GroupChat.decodeRemovalNotice(String(bytes, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+        if (notice == null) {
+            Log.w(TAG, "consumeRemovalNotice: malformed removal notice")
+            return true
+        }
+        val record = getRecord(notice.groupId) ?: run {
+            Log.w(TAG, "consumeRemovalNotice: unknown group ${notice.groupId.take(16)}…")
+            return true
+        }
+        val ownerEntry = record.ownerEntry()
+        if (ownerEntry == null || ownerEntry.ed25519SigningKeyHex.isBlank()) {
+            Log.w(TAG, "consumeRemovalNotice: local record has no owner entry with a signing key")
+            return true
+        }
+        if (!notice.ownerIdentity.equals(record.ownerNoiseKeyHex, ignoreCase = true)) {
+            Log.w(TAG, "consumeRemovalNotice: notice owner is not the record owner")
+            return true
+        }
+        val senderMatchesOwner = when {
+            senderNostrPubkeyHex != null ->
+                ownerEntry.nostrPubkeyHex.equals(senderNostrPubkeyHex, ignoreCase = true)
+            senderPeerID != null ->
+                ContactIdentityResolver.peerIdForNoiseKeyHex(ownerEntry.noiseKeyHex)
+                    ?.equals(senderPeerID.lowercase()) == true
+            else -> false
+        }
+        if (!senderMatchesOwner) {
+            Log.w(TAG, "consumeRemovalNotice: DM sender is not the group owner")
+            return true
+        }
+        val verifier: (ByteArray, ByteArray, ByteArray) -> Boolean =
+            { signature, data, key -> encryptionService.verifyEd25519Signature(signature, data, key) }
+        if (!notice.verifySignature(ownerEntry.ed25519SigningKeyHex, verifier)) {
+            Log.w(TAG, "consumeRemovalNotice: notice signature invalid")
+            return true
+        }
+        if (notice.rosterRevision < record.rosterRevision) {
+            Log.w(TAG, "consumeRemovalNotice: stale notice revision ${notice.rosterRevision}")
+            return true
+        }
+        Log.d(TAG, "consumeRemovalNotice: removed from ${notice.groupId.take(16)}… at rev ${notice.rosterRevision}")
+        deleteGroupLocally(notice.groupId)
+        return true
+    }
+
+    /**
+     * Delete a group locally — record, stored key material, transcript,
+     * and queued outbox entries — as the removed member does on receipt of
+     * a valid removal notice. No network traffic. Never throws.
+     */
+    fun deleteGroupLocally(groupId: String) {
+        synchronized(recordsLock) {
+            val updated = _groupRecords.value.toMutableMap()
+            updated.remove(groupId)
+            _groupRecords.value = updated
+            dataManager.saveGroupRecords(updated)
+        }
+        synchronized(keysLock) {
+            identityStore.removeSecureValue(keyStoreKey(groupId))
+        }
+        try {
+            com.bitchat.android.services.AppStateStore.deletePrivateConversation(groupId)
+        } catch (e: Exception) {
+            Log.w(TAG, "deleteGroupLocally: deletePrivateConversation failed: ${e.message}")
+        }
+        val remaining = dataManager.loadGroupOutbox().filter { it.groupId != groupId }
+        dataManager.saveGroupOutbox(remaining)
+        Log.d(TAG, "deleteGroupLocally: ${groupId.take(16)}… removed from this device")
     }
 
     // MARK: - Durable group outbox
