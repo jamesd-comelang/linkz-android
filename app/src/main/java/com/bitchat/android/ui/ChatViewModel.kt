@@ -553,6 +553,11 @@ class ChatViewModel(
         com.bitchat.android.services.AppStateStore.reloadConversationPersistence(
             getApplication()
         )
+        // Group display names come from GroupKeyManager (app-only); re-set the provider
+        // here because a reused process may have cleared the process-wide state.
+        com.bitchat.android.services.AppStateStore.groupDisplayNameProvider = { groupId ->
+            com.bitchat.android.services.GroupKeyManager.getInstance(getApplication()).getRecord(groupId)?.groupName
+        }
         // Friend requests (New Friends inbox) persist in DataManager; hydrate
         // the process store so the background processor and the UI share one list.
         com.bitchat.android.services.AppStateStore.setFriendRequests(dataManager.loadFriendRequests())

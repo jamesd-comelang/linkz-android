@@ -40,6 +40,12 @@ class BitchatApplication : Application() {
             com.bitchat.android.services.AppStateStore.initializeConversationPersistence(this)
         } catch (_: Exception) { }
 
+        // Group display names come from GroupKeyManager, which is app-only and must
+        // never be referenced from AppStateStore (shared into the wear app).
+        com.bitchat.android.services.AppStateStore.groupDisplayNameProvider = { groupId ->
+            com.bitchat.android.services.GroupKeyManager.getInstance(applicationContext).getRecord(groupId)?.groupName
+        }
+
         // Warm up Nostr identity to ensure npub is available for favorite notifications
         try {
             com.bitchat.android.nostr.NostrIdentityBridge.getCurrentNostrIdentity(this)

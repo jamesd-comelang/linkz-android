@@ -101,9 +101,6 @@ object AppStateStore {
     fun initializeConversationPersistence(context: Context) {
         val repository = ConversationRepository.getInstance(context.applicationContext)
         conversationRepository = repository
-        groupDisplayNameProvider = { groupId ->
-            GroupKeyManager.getInstance(context.applicationContext).getRecord(groupId)?.groupName
-        }
         repository.initialize(::restorePrivateConversations)
     }
 
@@ -114,9 +111,6 @@ object AppStateStore {
     fun reloadConversationPersistence(context: Context) {
         val repository = ConversationRepository.getInstance(context.applicationContext)
         conversationRepository = repository
-        groupDisplayNameProvider = { groupId ->
-            GroupKeyManager.getInstance(context.applicationContext).getRecord(groupId)?.groupName
-        }
         repository.reload(::restorePrivateConversations)
     }
 
