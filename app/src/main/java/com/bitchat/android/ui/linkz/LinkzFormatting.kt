@@ -87,14 +87,6 @@ fun formatChatTime(timestampMs: Long, nowMs: Long = System.currentTimeMillis()):
 fun shortFingerprint(fingerprint: String): String =
     fingerprint.takeIf { it.isNotBlank() }?.take(12) ?: ""
 
-/**
- * Default group name, WeChat-style: the selected members' display names
- * joined with ", ". The group create screen always passes a non-blank
- * name, so the key manager's blank-name rejection stays a safety net.
- */
-fun groupDefaultName(displayNames: List<String>): String =
-    displayNames.joinToString(", ")
-
 /** A–Z section key for a display name; "#" for anything not starting A–Z. */
 fun sectionKeyForName(displayName: String): Char {
     val first = displayName.firstOrNull() ?: return '#'

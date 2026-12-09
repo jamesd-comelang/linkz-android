@@ -71,6 +71,18 @@ const val GROUP_MIN_INVITEES: Int = 2
 /** WeChat custom group-name limit (plan §1.5). Longer names are truncated at creation. */
 const val GROUP_NAME_MAX_CHARS: Int = 30
 
+/**
+ * WeChat-style default group name: "Group Chat(N)", where N is the total
+ * member count including the creator — e.g. "Group Chat(2)" for a group
+ * the creator made with one invitee. A group with no custom name shows
+ * this; a renamed group never matches [isDefaultGroupName].
+ */
+fun groupDefaultName(memberCount: Int): String = "Group Chat($memberCount)"
+
+/** True when the name is still a WeChat-style default name. */
+fun isDefaultGroupName(name: String): Boolean =
+    name.matches(Regex("^Group Chat\\(\\d+\\)$"))
+
 /** DM content prefix for a group key-bundle push. A DM whose content starts with this is a bundle, not a chat message. */
 const val GROUP_BUNDLE_DM_PREFIX: String = "linkz-group-bundle-v1:"
 

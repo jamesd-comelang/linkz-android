@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitchat.android.favorites.FavoritesPersistenceService
+import com.bitchat.android.model.groupDefaultName
 import com.bitchat.android.services.ContactIdentityResolver
 import com.bitchat.android.ui.theme.LinkzColors
 import kotlinx.coroutines.launch
@@ -215,8 +216,9 @@ fun LinkzGroupCreateScreen(
                         )
                         .clickable(enabled = doneEnabled) {
                             val noiseHexes = selectedIds.mapNotNull { eligibleNoiseHex[it] }
-                            val names = selectedContacts.map { it.displayName }
-                            onDone(noiseHexes, groupDefaultName(names))
+                            // Default name is "Group Chat(N)" with the
+                            // creator counted, WeChat-style.
+                            onDone(noiseHexes, groupDefaultName(selectedIds.size + 1))
                         },
                     contentAlignment = Alignment.Center
                 ) {

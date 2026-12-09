@@ -4,14 +4,17 @@ import com.bitchat.android.ui.linkz.ContactSection
 import com.bitchat.android.ui.linkz.LinkzContact
 import com.bitchat.android.ui.linkz.dedupeLinkzContacts
 import com.bitchat.android.ui.linkz.formatChatTime
+import com.bitchat.android.model.groupDefaultName
+import com.bitchat.android.model.isDefaultGroupName
 import com.bitchat.android.ui.linkz.groupContactsBySection
-import com.bitchat.android.ui.linkz.groupDefaultName
 import com.bitchat.android.ui.linkz.railTargetIndex
 import com.bitchat.android.ui.linkz.sectionKeyForName
 import com.bitchat.android.ui.linkz.shortFingerprint
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LinkzFormattingTest {
@@ -87,10 +90,19 @@ class LinkzFormattingTest {
     }
 
     @Test
-    fun groupDefaultNameJoinsWithComma() {
-        assertEquals("Amy, Bo", groupDefaultName(listOf("Amy", "Bo")))
-        assertEquals("Amy", groupDefaultName(listOf("Amy")))
-        assertEquals("", groupDefaultName(emptyList()))
+    fun groupDefaultNameIsGroupChatWithCount() {
+        assertEquals("Group Chat(2)", groupDefaultName(2))
+        assertEquals("Group Chat(3)", groupDefaultName(3))
+        assertEquals("Group Chat(500)", groupDefaultName(500))
+    }
+
+    @Test
+    fun isDefaultGroupNameMatchesOnlyTheDefaultPattern() {
+        assertTrue(isDefaultGroupName("Group Chat(2)"))
+        assertTrue(isDefaultGroupName("Group Chat(500)"))
+        assertFalse(isDefaultGroupName("Group Chat"))
+        assertFalse(isDefaultGroupName("Amy, Bo"))
+        assertFalse(isDefaultGroupName("Group Chat(2) "))
     }
 
     @Test

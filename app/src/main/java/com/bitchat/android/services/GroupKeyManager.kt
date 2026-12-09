@@ -28,6 +28,8 @@ import com.bitchat.android.model.GROUP_PROTOCOL_VERSION
 import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
 import com.bitchat.android.model.GroupBundleConsumer
 import com.bitchat.android.model.GroupJoinPayload
+import com.bitchat.android.model.groupDefaultName
+import com.bitchat.android.model.isDefaultGroupName
 import com.bitchat.android.nostr.NostrIdentityBridge
 import com.bitchat.android.ui.DataManager
 import com.bitchat.android.util.hexEncodedString
@@ -523,10 +525,12 @@ class GroupKeyManager private constructor(
             joinedAt = System.currentTimeMillis(),
             seq = (record.members.maxOfOrNull { it.seq } ?: 0) + 1
         )
-        val newRecord = record.copy(
-            members = record.members + newMember,
-            rosterRevision = record.rosterRevision + 1,
-            controlSequence = record.controlSequence + 1
+        val newRecord = syncDefaultGroupName(
+            record.copy(
+                members = record.members + newMember,
+                rosterRevision = record.rosterRevision + 1,
+                controlSequence = record.controlSequence + 1
+            )
         )
         return publishMembershipChange(
             oldRecord = record,
@@ -591,11 +595,13 @@ class GroupKeyManager private constructor(
                 member
             }
         }
-        val newRecord = record.copy(
-            members = newMembers,
-            removalCutoffs = record.removalCutoffs + (target to cutoff),
-            rosterRevision = record.rosterRevision + 1,
-            controlSequence = record.controlSequence + 1
+        val newRecord = syncDefaultGroupName(
+            record.copy(
+                members = newMembers,
+                removalCutoffs = record.removalCutoffs + (target to cutoff),
+                rosterRevision = record.rosterRevision + 1,
+                controlSequence = record.controlSequence + 1
+            )
         )
         return publishMembershipChange(
             oldRecord = record,
@@ -603,6 +609,19 @@ class GroupKeyManager private constructor(
             delta = GroupRosterDelta(removed = listOf(GroupRemovedEntry(target, cutoff))),
             removalNoticeTarget = targetEntry
         )
+    }
+
+    /**
+     * WeChat-style default name tracks the active member count:
+     * "Group Chat(N)". A renamed group never matches the default
+     * pattern, so it is left alone. Applied when building the new
+     * record in add/remove, before the roster hash is computed — the
+     * hash commits to the name, so the rename must land first.
+     */
+    private fun syncDefaultGroupName(record: GroupRecord): GroupRecord {
+        if (!isDefaultGroupName(record.groupName)) return record
+        val activeCount = record.members.count { it.status == GroupMemberStatus.ACTIVE }
+        return record.copy(groupName = groupDefaultName(activeCount))
     }
 
     /** True when this device is the record's owner. */
