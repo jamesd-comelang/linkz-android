@@ -153,6 +153,12 @@ class MeshCore(
             messageHandler.groupBundleConsumer = value
         }
 
+    var groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null
+        set(value) {
+            field = value
+            messageHandler.groupRemovalNoticeConsumer = value
+        }
+
     private var isActive = false
 
     init {
@@ -252,6 +258,7 @@ class MeshCore(
         // MessageHandler drops profile packets silently.
         messageHandler.profileSyncHandler = profileSyncHandler
         messageHandler.groupBundleConsumer = groupBundleConsumer
+        messageHandler.groupRemovalNoticeConsumer = groupRemovalNoticeConsumer
         peerManager.delegate = object : PeerManagerDelegate {
             override fun onPeerListUpdated(peerIDs: List<String>) {
                 try { com.bitchat.android.services.AppStateStore.setTransportPeers(transport.id, peerIDs) } catch (_: Exception) { }

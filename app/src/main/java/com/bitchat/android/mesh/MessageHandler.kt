@@ -48,6 +48,14 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
      */
     var groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null
 
+    /**
+     * Group removal notices arriving by DM. Same shape as
+     * [groupBundleConsumer]: set by the app-side service, null on the
+     * watch, which has no GroupKeyManager. A consumed notice (valid or
+     * not) never reaches the DM transcript and never gets a delivery ack.
+     */
+    var groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null
+
     // Reference to PacketProcessor for recursive packet handling
     var packetProcessor: PacketProcessor? = null
 
@@ -148,6 +156,13 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
                         // Group key-bundle DMs are consumed here, never rendered
                         // as chat messages, and no delivery ack is sent for them.
                         if (groupBundleConsumer?.tryConsumeBundle(peerID, null, pmContent) == true) {
+                            return true
+                        }
+
+                        // Group removal notices are consumed here too, never
+                        // rendered as chat messages, and no delivery ack is
+                        // sent for them.
+                        if (groupRemovalNoticeConsumer?.tryConsumeRemovalNotice(peerID, null, pmContent) == true) {
                             return true
                         }
                         

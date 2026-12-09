@@ -33,6 +33,7 @@ class NostrDirectMessageHandler(
     private val repo: GeohashRepository,
     private val dataManager: com.bitchat.android.ui.DataManager,
     private val groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null,
+    private val groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null,
     private val seenStoreProvider: () -> SeenMessageStore = {
         SeenMessageStore.getInstance(application)
     }
@@ -356,6 +357,12 @@ class NostrDirectMessageHandler(
                 // chat messages. The sender is authenticated by the gift-wrap
                 // seal: senderPubkey is the verified Nostr pubkey.
                 if (groupBundleConsumer?.tryConsumeBundle(null, senderPubkey, pm.content) == true) {
+                    return
+                }
+
+                // Group removal notices are consumed here too, never
+                // rendered as chat messages.
+                if (groupRemovalNoticeConsumer?.tryConsumeRemovalNotice(null, senderPubkey, pm.content) == true) {
                     return
                 }
 

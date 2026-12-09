@@ -75,7 +75,8 @@ internal class NostrBackgroundEventProcessor(
         scope = scope,
         repo = geohashRepository,
         dataManager = dataManager,
-        groupBundleConsumer = groupKeyManager
+        groupBundleConsumer = groupKeyManager,
+        groupRemovalNoticeConsumer = groupKeyManager
     )
 
     init {
