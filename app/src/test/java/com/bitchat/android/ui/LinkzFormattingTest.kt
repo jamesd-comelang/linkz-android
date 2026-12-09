@@ -1,9 +1,10 @@
 package com.bitchat.android.ui
 
-import com.bitchat.android.ui.linkz.LinkzContact
-import com.bitchat.android.ui.linkz.dedupeLinkzContacts
-import com.bitchat.android.ui.linkz.formatChatTime
-import com.bitchat.android.ui.linkz.shortFingerprint
+import com.bitchat.android.ui.linkz.ContactSection
+import com.bitchat.android.ui.linkz.groupContactsBySection
+import com.bitchat.android.ui.linkz.groupDefaultName
+import com.bitchat.android.ui.linkz.railTargetIndex
+import com.bitchat.android.ui.linkz.sectionKeyForName
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
@@ -79,5 +80,63 @@ class LinkzFormattingTest {
     fun shortFingerprintTakesTwelveChars() {
         assertEquals("abcdef123456", shortFingerprint("abcdef1234567890"))
         assertEquals("", shortFingerprint(""))
+    }
+
+    @Test
+    fun groupDefaultNameJoinsWithComma() {
+        assertEquals("Amy, Bo", groupDefaultName(listOf("Amy", "Bo")))
+        assertEquals("Amy", groupDefaultName(listOf("Amy")))
+        assertEquals("", groupDefaultName(emptyList()))
+    }
+
+    @Test
+    fun sectionKeyIsFirstLetterUppercaseOrHash() {
+        assertEquals('A', sectionKeyForName("Aaron"))
+        assertEquals('A', sectionKeyForName("alice"))
+        assertEquals('Z', sectionKeyForName("Zoe"))
+        assertEquals('#', sectionKeyForName("3D"))
+        assertEquals('#', sectionKeyForName("丁建仁"))
+        assertEquals('#', sectionKeyForName(""))
+    }
+
+    @Test
+    fun groupContactsBySectionSortsLettersThenHash() {
+        val contacts = listOf(
+            LinkzContact(id = "peer-c", displayName = "Cy"),
+            LinkzContact(id = "peer-a2", displayName = "Aaron"),
+            LinkzContact(id = "peer-h", displayName = "丁建仁"),
+            LinkzContact(id = "peer-a1", displayName = "Amy"),
+            LinkzContact(id = "peer-b", displayName = "Bo")
+        )
+        val sections = groupContactsBySection(contacts)
+        assertEquals(
+            listOf('A', 'B', 'C', '#'),
+            sections.map { it.key }
+        )
+        assertEquals(
+            listOf("Aaron", "Amy"),
+            sections.first { it.key == 'A' }.contacts.map { it.displayName }
+        )
+        assertEquals(
+            listOf("丁建仁"),
+            sections.first { it.key == '#' }.contacts.map { it.displayName }
+        )
+        assertEquals(emptyList<ContactSection>(), groupContactsBySection(emptyList()))
+    }
+
+    @Test
+    fun railTargetJumpsToExactSectionOrNearestLater() {
+        val index = mapOf('☆' to 1, 'A' to 3, 'C' to 7, 'Z' to 12)
+        assertEquals(0, railTargetIndex('↑', index))
+        assertEquals(1, railTargetIndex('☆', index))
+        assertEquals(7, railTargetIndex('C', index))
+        // No 'B' section: nearest later section is 'C'.
+        assertEquals(7, railTargetIndex('B', index))
+        // No section at or after 'Z': falls back to the last section.
+        assertEquals(3, railTargetIndex('Z', mapOf('A' to 3)))
+        assertEquals(null, railTargetIndex('☆', mapOf('A' to 3)))
+        assertEquals(null, railTargetIndex('#', mapOf('A' to 3)))
+        assertEquals(null, railTargetIndex('M', emptyMap()))
+        assertEquals(0, railTargetIndex('↑', emptyMap()))
     }
 }
