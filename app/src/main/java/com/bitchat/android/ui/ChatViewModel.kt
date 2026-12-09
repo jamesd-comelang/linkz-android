@@ -862,6 +862,14 @@ class ChatViewModel(
                 router.sendPrivate(content, toPeerID, nickname, messageId) !=
                     com.bitchat.android.services.MessageRouter.RouteResult.DROPPED
             }
+
+        // Group chat (S2): signed control events (roster delta / remove)
+        // ride the Nostr group broadcast, sealed under the new key. A
+        // failed post returns false; the transition is not re-published —
+        // members still learn the roster from the bundle+snapshot DM.
+        groupKeyManager.controlEventPoster = { event ->
+            groupMessageSender.postControlEvent(event)
+        }
         groupMessageSender.deliverEcho = { groupId, echo ->
             viewModelScope.launch {
                 messageManager.addPrivateMessageDurably(
@@ -954,6 +962,45 @@ class ChatViewModel(
         com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
         return record
     }
+
+    /**
+     * Contacts the owner may add to [groupId] (mutual favorites with a
+     * Nostr pubkey, not already on the roster). Empty for a non-owner —
+     * the picker only opens for the owner.
+     */
+    fun groupAddCandidates(groupId: String): List<com.bitchat.android.services.GroupKeyManager.AddCandidate> {
+        val record = groupKeyManager.getRecord(groupId) ?: return emptyList()
+        val ownNoise = groupKeyManager.ownNoiseKeyHex() ?: return emptyList()
+        if (!record.ownerNoiseKeyHex.equals(ownNoise, ignoreCase = true)) return emptyList()
+        return groupKeyManager.addCandidates(groupId)
+    }
+
+    /** True when this device is the owner of [groupId]. */
+    fun isGroupOwner(groupId: String): Boolean {
+        val record = groupKeyManager.getRecord(groupId) ?: return false
+        val ownNoise = groupKeyManager.ownNoiseKeyHex() ?: return false
+        return record.ownerNoiseKeyHex.equals(ownNoise, ignoreCase = true)
+    }
+
+    /**
+     * Owner adds a contact to the group — in immediately, no accept step
+     * (instant-add, plan v14). Returns the new record, or null when
+     * validation fails. On success the new member's broadcast
+     * subscription opens immediately.
+     */
+    fun addGroupMember(groupId: String, contactNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? {
+        val record = groupKeyManager.addMember(groupId, contactNoiseKeyHex) ?: return null
+        com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
+        return record
+    }
+
+    /**
+     * Owner removes a member. Returns the new record, or null when
+     * validation fails. The removed member's client deletes the group
+     * locally on receipt of the owner-signed removal notice.
+     */
+    fun removeGroupMember(groupId: String, targetNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? =
+        groupKeyManager.removeMember(groupId, targetNoiseKeyHex)
 
     // MARK: - Private Chat Management (delegated)
     
