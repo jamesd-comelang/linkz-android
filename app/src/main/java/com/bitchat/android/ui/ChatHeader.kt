@@ -487,12 +487,21 @@ fun NicknameEditor(
     }
 }
 
+/**
+ * Whether the #mesh people count is shown. User rule 2026-12-08: the #mesh
+ * status must not show while Nostr relays are connected. The rule applies to
+ * the mesh channel only, so geohash/location channels always show their count.
+ */
+internal fun showMeshPeopleCount(isMeshChannel: Boolean, isNostrConnected: Boolean): Boolean =
+    !(isMeshChannel && isNostrConnected)
+
 @Composable
 fun PeerCounter(
-    connectedPeers: List<String>,
+    meshHeardPeers: Set<String>,
     joinedChannels: Set<String>,
     hasUnreadChannels: Map<String, Int>,
     isConnected: Boolean,
+    isNostrConnected: Boolean,
     selectedLocationChannel: com.bitchat.android.geohash.ChannelID?,
     geohashPeople: List<GeoPerson>,
     onClick: () -> Unit,
@@ -501,6 +510,13 @@ fun PeerCounter(
 ) {
     val palette = LocalBitchatPalette.current
     val colorScheme = MaterialTheme.colorScheme
+
+    val isMeshChannel = selectedLocationChannel is com.bitchat.android.geohash.ChannelID.Mesh ||
+        selectedLocationChannel == null
+    // The #mesh people count is hidden while Nostr relays are connected;
+    // if there is no joined-channel badge either, there is nothing to show.
+    val hideMeshPeopleCount = !showMeshPeopleCount(isMeshChannel, isNostrConnected)
+    if (hideMeshPeopleCount && (!showJoinedChannelCount || joinedChannels.isEmpty())) return
 
     // Compute channel-aware people count and color (matches iOS logic exactly)
     val (peopleCount, countColor) = when (selectedLocationChannel) {
@@ -511,8 +527,10 @@ fun PeerCounter(
         }
         is com.bitchat.android.geohash.ChannelID.Mesh,
         null -> {
-            // Mesh channel: show Bluetooth-connected peers (excluding self)
-            val count = connectedPeers.size
+            // Mesh channel: distinct peers heard from on #mesh (a plain text
+            // MESSAGE 0x02 from them), not Bluetooth-connected peers. BLE
+            // connects, scans, and ANNOUNCE heartbeats never change it.
+            val count = meshHeardPeers.size
             Pair(count, if (isConnected && count > 0) colorScheme.secondary else palette.textTertiary)
         }
     }
@@ -534,25 +552,27 @@ fun PeerCounter(
             .height(HeaderTapTarget)
             .padding(horizontal = 6.dp)
     ) {
-        Icon(
-            // The extracted people glyph stays legible at the compact header scale; the number
-            // beside it carries the precise count.
-            painter = painterResource(R.drawable.ic_spec_people),
-            contentDescription = when (selectedLocationChannel) {
-                is com.bitchat.android.geohash.ChannelID.Location -> stringResource(R.string.cd_geohash_participants)
-                else -> stringResource(R.string.cd_connected_peers)
-            },
-            modifier = Modifier.size(HeaderIconSize),
-            tint = animatedCountColor
-        )
+        if (!hideMeshPeopleCount) {
+            Icon(
+                // The extracted people glyph stays legible at the compact header scale; the number
+                // beside it carries the precise count.
+                painter = painterResource(R.drawable.ic_spec_people),
+                contentDescription = when (selectedLocationChannel) {
+                    is com.bitchat.android.geohash.ChannelID.Location -> stringResource(R.string.cd_geohash_participants)
+                    else -> stringResource(R.string.cd_connected_peers)
+                },
+                modifier = Modifier.size(HeaderIconSize),
+                tint = animatedCountColor
+            )
 
-        AnimatedCount(
-            count = peopleCount,
-            style = MaterialTheme.typography.bodyMedium,
-            fontSize = HeaderTextSize,
-            color = animatedCountColor,
-            fontWeight = FontWeight.Medium
-        )
+            AnimatedCount(
+                count = peopleCount,
+                style = MaterialTheme.typography.bodyMedium,
+                fontSize = HeaderTextSize,
+                color = animatedCountColor,
+                fontWeight = FontWeight.Medium
+            )
+        }
 
         if (showJoinedChannelCount && joinedChannels.isNotEmpty()) {
             AnimatedCount(
@@ -650,11 +670,12 @@ private fun MainHeader(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val palette = LocalBitchatPalette.current
-    val connectedPeers by viewModel.connectedPeers.collectAsStateWithLifecycle()
+    val meshHeardPeers by viewModel.meshHeardPeers.collectAsStateWithLifecycle()
     val joinedChannels by viewModel.joinedChannels.collectAsStateWithLifecycle()
     val hasUnreadChannels by viewModel.unreadChannelMessages.collectAsStateWithLifecycle()
     val hasUnreadPrivateMessages by viewModel.unreadPrivateMessages.collectAsStateWithLifecycle()
     val isConnected by viewModel.isConnected.collectAsStateWithLifecycle()
+    val isNostrConnected by viewModel.isNostrConnected.collectAsStateWithLifecycle()
     val selectedLocationChannel by viewModel.selectedLocationChannel.collectAsStateWithLifecycle()
     val geohashPeople by viewModel.geohashPeople.collectAsStateWithLifecycle()
 
@@ -738,10 +759,11 @@ private fun MainHeader(
                 }
 
                 PeerCounter(
-                    connectedPeers = connectedPeers.filter { it != viewModel.myPeerID },
+                    meshHeardPeers = meshHeardPeers,
                     joinedChannels = joinedChannels,
                     hasUnreadChannels = hasUnreadChannels,
                     isConnected = isConnected,
+                    isNostrConnected = isNostrConnected,
                     selectedLocationChannel = selectedLocationChannel,
                     geohashPeople = geohashPeople,
                     onClick = onSidebarClick,
