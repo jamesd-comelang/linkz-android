@@ -115,7 +115,14 @@ class ConversationListPreferencesTest {
 
         assertEquals(setOf("group_xyz"), afterIdentityResolution.savedGroups.value)
         assertEquals(setOf("group_xyz"), afterIdentityResolution.nicknamesHiddenGroups.value)
-        assertFalse(afterIdentityResolution.isSaved("group_abc"))
+        // Lookups canonicalize the queried ID (normalize), so the old alias
+        // keeps resolving to the rekeyed state — that is the point of
+        // canonicalizeAliases: state must not disappear when an identity
+        // resolves. The canonical ID resolves too.
+        assertTrue(afterIdentityResolution.isSaved("group_abc"))
+        assertTrue(afterIdentityResolution.isSaved("group_xyz"))
+        assertTrue(afterIdentityResolution.areNicknamesHidden("group_abc"))
+        assertTrue(afterIdentityResolution.areNicknamesHidden("group_xyz"))
     }
 
     @Test
