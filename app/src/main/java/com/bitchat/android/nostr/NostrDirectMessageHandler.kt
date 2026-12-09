@@ -32,6 +32,7 @@ class NostrDirectMessageHandler(
     private val scope: CoroutineScope,
     private val repo: GeohashRepository,
     private val dataManager: com.bitchat.android.ui.DataManager,
+    private val groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null,
     private val seenStoreProvider: () -> SeenMessageStore = {
         SeenMessageStore.getInstance(application)
     }
@@ -348,6 +349,13 @@ class NostrDirectMessageHandler(
                         nostrTransport.sendDeliveryAckGeohash(pm.messageID, senderPubkey, recipientIdentity)
                         seenStore.markDelivered(pm.messageID)
                     }
+                    return
+                }
+
+                // Group key-bundle DMs are consumed here, never rendered as
+                // chat messages. The sender is authenticated by the gift-wrap
+                // seal: senderPubkey is the verified Nostr pubkey.
+                if (groupBundleConsumer?.tryConsumeBundle(null, senderPubkey, pm.content) == true) {
                     return
                 }
 

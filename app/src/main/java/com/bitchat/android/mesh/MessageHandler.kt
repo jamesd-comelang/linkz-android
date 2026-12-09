@@ -39,6 +39,15 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
     // profile packets are dropped silently (old clients behave the same way).
     var profileSyncHandler: com.bitchat.android.model.ProfileSyncHandler? = null
 
+    /**
+     * Group key-bundle consumer (phone only). Set by the app-side service
+     * that creates this MessageHandler; null on the watch, where bundle DMs
+     * would fall through to the transcript — the watch has no GroupKeyManager.
+     * A consumed bundle (valid or not) never reaches the DM transcript and
+     * never gets a delivery ack.
+     */
+    var groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null
+
     // Reference to PacketProcessor for recursive packet handling
     var packetProcessor: PacketProcessor? = null
 
@@ -133,6 +142,12 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
                             handleFavoriteNotificationFromMesh(pmContent, peerID)
                             // Acknowledge delivery for UX parity
                             sendDeliveryAck(privateMessage.messageID, peerID)
+                            return true
+                        }
+
+                        // Group key-bundle DMs are consumed here, never rendered
+                        // as chat messages, and no delivery ack is sent for them.
+                        if (groupBundleConsumer?.tryConsumeBundle(peerID, null, pmContent) == true) {
                             return true
                         }
                         

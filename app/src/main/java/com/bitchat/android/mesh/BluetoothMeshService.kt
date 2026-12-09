@@ -663,6 +663,11 @@ class BluetoothMeshService(private val context: Context) : TransportBridgeServic
         messageHandler.profileSyncHandler =
             com.bitchat.android.services.ProfileSyncManager.getInstance(context.applicationContext)
 
+        // Group chat: bundle DMs arriving over BLE are consumed by the key
+        // manager instead of reaching the DM transcript.
+        messageHandler.groupBundleConsumer =
+            com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
+
         // BluetoothConnectionManager delegates
         connectionManager.delegate = object : BluetoothConnectionManagerDelegate {
         override fun onPacketReceived(

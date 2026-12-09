@@ -143,6 +143,16 @@ class MeshCore(
             messageHandler.profileSyncHandler = value
         }
 
+    /**
+     * Group key-bundle consumer (phone only). Same forwarding shape as
+     * [profileSyncHandler]: set by the app-side service, null on the watch.
+     */
+    var groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null
+        set(value) {
+            field = value
+            messageHandler.groupBundleConsumer = value
+        }
+
     private var isActive = false
 
     init {
@@ -241,6 +251,7 @@ class MeshCore(
         // [profileSyncHandler]); the watch leaves it null, so its
         // MessageHandler drops profile packets silently.
         messageHandler.profileSyncHandler = profileSyncHandler
+        messageHandler.groupBundleConsumer = groupBundleConsumer
         peerManager.delegate = object : PeerManagerDelegate {
             override fun onPeerListUpdated(peerIDs: List<String>) {
                 try { com.bitchat.android.services.AppStateStore.setTransportPeers(transport.id, peerIDs) } catch (_: Exception) { }

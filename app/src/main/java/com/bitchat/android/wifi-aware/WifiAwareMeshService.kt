@@ -199,6 +199,10 @@ class WifiAwareMeshService(private val context: Context) : MeshService, Transpor
         // handler null and drops them silently).
         meshCore.profileSyncHandler =
             com.bitchat.android.services.ProfileSyncManager.getInstance(context.applicationContext)
+        // Group chat: bundle DMs arriving over this transport are consumed
+        // by the key manager instead of reaching the DM transcript.
+        meshCore.groupBundleConsumer =
+            com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
         fragmentingSender = FragmentingPacketSender(serviceScope, meshCore.fragmentManager, TAG)
     }
 

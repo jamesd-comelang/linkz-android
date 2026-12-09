@@ -73,7 +73,8 @@ internal class NostrBackgroundEventProcessor(
         updateDeliveryStatus = ::updateDeliveryStatus,
         scope = scope,
         repo = geohashRepository,
-        dataManager = dataManager
+        dataManager = dataManager,
+        groupBundleConsumer = groupKeyManager
     )
 
     init {
