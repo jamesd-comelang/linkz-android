@@ -115,6 +115,16 @@ object AppConstants {
         const val INACTIVITY_TIMEOUT_MS: Long = 5_000L
         const val MAX_RETRY_ATTEMPTS: Int = 5
         const val STOP_TIMEOUT_MS: Long = 7_000L
+        /**
+         * Tor fail-safe window: if Tor has not finished bootstrapping within
+         * this long after Tor mode was turned on, or if this many SOCKS
+         * failures arrive while Tor was up, Tor is turned off automatically
+         * so relay traffic can go direct instead of dying at a dead proxy.
+         * A first bootstrap can legitimately take 30-60s+, so 120s gives
+         * about 2x headroom; the S26 failure ran 65s+ with no progress.
+         */
+        const val TOR_AUTO_DISABLE_AFTER_MS: Long = 120_000L
+        const val TOR_SOCKS_FAILURES_TO_DISABLE: Int = 3
     }
 
     object UI {

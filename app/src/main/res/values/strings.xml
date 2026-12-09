@@ -224,6 +224,7 @@
   <string name="about_tor_off">Tor Off</string>
   <string name="about_tor_on">Tor On</string>
   <string name="about_tor_route">Route internet over Tor for enhanced privacy.</string>
+  <string name="about_tor_auto_disabled">Tor was turned off after failing to connect. Turn it back on to retry.</string>
   <string name="about_tor_status">Tor Status: %1$s, bootstrap %2$d%%</string>
   <string name="about_last">Last: %1$s</string>
   <string name="about_emergency_title">Panic Mode</string>

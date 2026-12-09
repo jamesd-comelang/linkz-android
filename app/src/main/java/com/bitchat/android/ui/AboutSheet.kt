@@ -515,7 +515,10 @@ fun AboutSheet(
                         var liveVoiceEnabled by remember {
                             mutableStateOf(com.bitchat.android.features.voice.LiveVoicePreferences.isEnabled(context))
                         }
-                        val torMode = remember { mutableStateOf(TorPreferenceManager.get(context)) }
+                        // Collected from the preference flow (not a snapshot)
+                        // so the row updates live when the Tor fail-safe
+                        // turns Tor off while this sheet is open.
+                        val torMode by TorPreferenceManager.modeFlow.collectAsState()
                         val torProvider = remember { ArtiTorManager.getInstance() }
                         val torStatus by torProvider.statusFlow.collectAsState()
                         val torAvailable = remember { torProvider.isTorAvailable() }
@@ -604,29 +607,52 @@ fun AboutSheet(
                                     SettingsToggleRow(
                                         icon = Icons.Filled.Security,
                                         title = stringResource(R.string.about_tor_title),
-                                        subtitle = stringResource(R.string.about_tor_route),
-                                        checked = torMode.value == TorMode.ON,
+                                        subtitle = if (torStatus.autoDisabled) {
+                                            stringResource(R.string.about_tor_auto_disabled)
+                                        } else {
+                                            stringResource(R.string.about_tor_route)
+                                        },
+                                        checked = torMode == TorMode.ON,
                                         onCheckedChange = { enabled ->
                                             if (torAvailable) {
-                                                torMode.value = if (enabled) TorMode.ON else TorMode.OFF
-                                                TorPreferenceManager.set(context, torMode.value)
+                                                TorPreferenceManager.set(
+                                                    context,
+                                                    if (enabled) TorMode.ON else TorMode.OFF
+                                                )
                                             }
                                         },
                                         enabled = torAvailable,
-                                        statusIndicator = if (torMode.value == TorMode.ON) {
-                                            {
-                                                val statusColor = when {
-                                                    torStatus.running && torStatus.bootstrapPercent >= 100 -> colorScheme.primary
-                                                    torStatus.running -> palette.accentOrange
-                                                    else -> colorScheme.error
+                                        statusIndicator = when {
+                                            torMode == TorMode.ON -> {
+                                                {
+                                                    val statusColor = when {
+                                                        torStatus.running && torStatus.bootstrapPercent >= 100 -> colorScheme.primary
+                                                        torStatus.running -> palette.accentOrange
+                                                        else -> colorScheme.error
+                                                    }
+                                                    Surface(
+                                                        color = statusColor,
+                                                        shape = CircleShape,
+                                                        modifier = Modifier.size(8.dp)
+                                                    ) {}
                                                 }
-                                                Surface(
-                                                    color = statusColor,
-                                                    shape = CircleShape,
-                                                    modifier = Modifier.size(8.dp)
-                                                ) {}
                                             }
-                                        } else null
+                                            // Fail-safe mark: Tor was turned
+                                            // off after sustained failure,
+                                            // not by the user. Red dot plus
+                                            // the note above, until Tor is
+                                            // turned back on.
+                                            torStatus.autoDisabled -> {
+                                                {
+                                                    Surface(
+                                                        color = colorScheme.error,
+                                                        shape = CircleShape,
+                                                        modifier = Modifier.size(8.dp)
+                                                    ) {}
+                                                }
+                                            }
+                                            else -> null
+                                        }
                                     )
 
                                     HorizontalDivider(
@@ -1195,11 +1221,11 @@ fun AboutSheet(
 
                     // Tor Status (when enabled)
                     item(key = "tor_status") {
-                        val torMode = remember { mutableStateOf(TorPreferenceManager.get(context)) }
+                        val torMode by TorPreferenceManager.modeFlow.collectAsState()
                         val torProvider = remember { ArtiTorManager.getInstance() }
                         val torStatus by torProvider.statusFlow.collectAsState()
 
-                        if (torMode.value == TorMode.ON) {
+                        if (torMode == TorMode.ON) {
                             Column(modifier = Modifier.padding(top = 12.dp)) {
                                 Surface(
                                     modifier = Modifier

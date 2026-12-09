@@ -48,7 +48,13 @@ class ArtiTorManager private constructor() {
         val running: Boolean = false,
         val bootstrapPercent: Int = 0,
         val lastLogLine: String = "",
-        val state: TorState = TorState.OFF
+        val state: TorState = TorState.OFF,
+        /**
+         * True when the Tor fail-safe turned Tor off after sustained
+         * failure. Stays set until the user turns Tor back on, so the
+         * settings page can show why Tor is off.
+         */
+        val autoDisabled: Boolean = false
     )
 
     companion object {
@@ -93,6 +99,16 @@ class ArtiTorManager private constructor() {
     private var inactivityJob: Job? = null
     private var retryJob: Job? = null
     private var currentApplication: Application? = null
+    // Tor fail-safe: one wall-clock budget per enable. Internal Arti
+    // restarts do not re-arm it — a Tor that keeps restarting without ever
+    // becoming ready is still failing.
+    private val torFailureTracker = TorFailureTracker(
+        AppConstants.Tor.TOR_AUTO_DISABLE_AFTER_MS,
+        AppConstants.Tor.TOR_SOCKS_FAILURES_TO_DISABLE
+    )
+    private var torFailureWatchdogJob: Job? = null
+    @Volatile
+    private var torEnabledAtMs: Long = 0L
 
     private enum class LifecycleState { STOPPED, STARTING, RUNNING, STOPPING }
 
@@ -126,6 +142,11 @@ class ArtiTorManager private constructor() {
             initialized = true
             currentApplication = application
             TorPreferenceManager.init(application)
+            // Restore the fail-safe mark from a previous run so the settings
+            // page still shows why Tor is off after a restart.
+            _statusFlow.update {
+                it.copy(autoDisabled = TorPreferenceManager.isAutoDisabled(application))
+            }
 
             val logListener = ArtiLogListener { logLine ->
                 val text = logLine ?: return@ArtiLogListener
@@ -171,6 +192,88 @@ class ArtiTorManager private constructor() {
     fun currentSocksAddress(): InetSocketAddress? = socksAddr
 
     /**
+     * Tor fail-safe, part 1: bootstrap deadline. Arms a one-shot watchdog
+     * when Tor is turned on; if Tor still is not ready when it fires, Tor
+     * is turned off automatically. Internal Arti restarts do not re-arm it.
+     */
+    private fun armTorFailureWatchdog() {
+        torFailureWatchdogJob?.cancel()
+        torFailureWatchdogJob = appScope.launch {
+            delay(AppConstants.Tor.TOR_AUTO_DISABLE_AFTER_MS)
+            if (desiredMode == TorMode.ON &&
+                torFailureTracker.isBootstrapOverdue(
+                    torEnabledAtMs,
+                    System.currentTimeMillis(),
+                    isProxyEnabled()
+                )
+            ) {
+                autoDisableTor(
+                    "Tor did not finish bootstrapping within " +
+                        "${AppConstants.Tor.TOR_AUTO_DISABLE_AFTER_MS}ms"
+                )
+            }
+        }
+    }
+
+    private fun disarmTorFailureWatchdog() {
+        torFailureWatchdogJob?.cancel()
+        torFailureWatchdogJob = null
+    }
+
+    /**
+     * Tor fail-safe, part 2: Tor broke after working. Called by
+     * [com.bitchat.android.nostr.NostrRelayManager] when a relay connect
+     * fails at the Tor SOCKS proxy. Only counts while Tor is up, or in
+     * the ERROR state (Tor gave up), so failures during the bootstrap
+     * grace period are owned by the watchdog above, not punished here.
+     * The caller already excluded per-relay failures: it only reports
+     * proxy-dead failures, and only when no relay is currently
+     * connected through Tor.
+     */
+    fun reportSocksFailure() {
+        val state = _statusFlow.value.state
+        if (desiredMode != TorMode.ON ||
+            (!isProxyEnabled() && state != TorState.ERROR)
+        ) {
+            return
+        }
+        if (torFailureTracker.recordSocksFailure(System.currentTimeMillis())) {
+            autoDisableTor(
+                "Repeated SOCKS failures while Tor was running " +
+                    "(${AppConstants.Tor.TOR_SOCKS_FAILURES_TO_DISABLE} in " +
+                    "${AppConstants.Tor.TOR_AUTO_DISABLE_AFTER_MS}ms)"
+            )
+        }
+    }
+
+    /**
+     * Called when any relay connects: Tor demonstrably carries traffic,
+     * so past SOCKS failures are stale and must not accumulate toward
+     * the fail-safe. This is what keeps one relay's circuit failure
+     * from ever tripping the auto-off while other relays work.
+     */
+    fun resetSocksFailures() {
+        torFailureTracker.reset()
+    }
+
+    /**
+     * Turns Tor off through the same path as the manual toggle
+     * ([TorPreferenceManager.set]): the persisted mode becomes OFF, the
+     * mode collector applies it (stops Arti, clears the SOCKS address,
+     * rebuilds the OkHttp clients and reconnects the relays direct), and
+     * the fail-safe mark is recorded so the settings page shows why.
+     * No confirmation dialog: this is the user's explicit instruction.
+     */
+    private fun autoDisableTor(reason: String) {
+        if (desiredMode != TorMode.ON) return
+        Log.w(TAG, "Tor failsafe: turning Tor off — $reason")
+        val app = currentApplication ?: return
+        TorPreferenceManager.setAutoDisabled(app, true)
+        _statusFlow.update { it.copy(autoDisabled = true) }
+        TorPreferenceManager.set(app, TorMode.OFF)
+    }
+
+    /**
      * Wait until the currently selected HTTP route can be used.
      *
      * When Tor mode is enabled, [socksAddr] is intentionally published before
@@ -205,6 +308,7 @@ class ArtiTorManager private constructor() {
                 when (mode) {
                     TorMode.OFF -> {
                         Log.i(TAG, "applyMode: OFF -> stopping tor")
+                        disarmTorFailureWatchdog()
                         lifecycleState = LifecycleState.STOPPING
                         _statusFlow.value = _statusFlow.value.copy(
                             mode = TorMode.OFF,
@@ -233,6 +337,12 @@ class ArtiTorManager private constructor() {
                             currentSocksPort = DEFAULT_SOCKS_PORT
                         }
                         bindRetryAttempts = 0
+                        // Manual re-enable: the old fail-safe mark is gone.
+                        // (The persisted flag is cleared by TorPreferenceManager.set.)
+                        _statusFlow.update { it.copy(autoDisabled = false) }
+                        torFailureTracker.reset()
+                        torEnabledAtMs = System.currentTimeMillis()
+                        armTorFailureWatchdog()
                         lifecycleState = LifecycleState.STARTING
                         _statusFlow.value = _statusFlow.value.copy(
                             mode = TorMode.ON,
@@ -499,6 +609,8 @@ class ArtiTorManager private constructor() {
                     )
                 }
                 stopInactivityMonitoring()
+                // Tor is up: the bootstrap deadline no longer applies.
+                disarmTorFailureWatchdog()
                 completeWaitersIf(TorState.RUNNING)
             }
 

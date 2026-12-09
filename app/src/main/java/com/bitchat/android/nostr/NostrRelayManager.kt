@@ -2,6 +2,8 @@ package com.bitchat.android.nostr
 
 import android.util.Log
 import com.bitchat.android.geohash.LiveLocationPrivacyGate
+import com.bitchat.android.net.ArtiTorManager
+import com.bitchat.android.net.TorFailureTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1103,6 +1105,17 @@ class NostrRelayManager private constructor() {
             ?.takeIf { relayUrl !in nonLiveRelayUrls }
 
         updateRelayStatus(relayUrl, false, error)
+        // Tor fail-safe signal: a connect that failed at the Tor SOCKS
+        // proxy itself ("SOCKS: Connection refused", or the proxy
+        // listener gone). Only reported when no relay is currently
+        // connected through Tor: one relay failing while others are up
+        // is a per-relay failure (e.g. that relay's circuit build
+        // failing), not Tor, and must never trip the auto-off.
+        if (TorFailureTracker.isProxyDeadFailure(error) &&
+            relaysList.none { it.isConnected }
+        ) {
+            ArtiTorManager.getInstance().reportSocksFailure()
+        }
         if (!desiredConnected.get() ||
             !isNetworkActionAllowed(connectionToken)
         ) return
@@ -1144,6 +1157,10 @@ class NostrRelayManager private constructor() {
             relay.lastConnectedAt = System.currentTimeMillis()
             relay.reconnectAttempts = 0
             relay.nextReconnectTime = null
+            // A relay just connected through Tor, so Tor works: past
+            // SOCKS failures are stale and must not accumulate toward
+            // the fail-safe.
+            ArtiTorManager.getInstance().resetSocksFailures()
         } else {
             relay.lastDisconnectedAt = System.currentTimeMillis()
         }
