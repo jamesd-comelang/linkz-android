@@ -52,10 +52,10 @@ jobs:
         run: tools/arti-build/verify-checksums.sh
 
       - name: Run unit tests
-        run: ./gradlew testDebugUnitTest
+        run: tools/ci/retry-on-plugin-error.sh ./gradlew testDebugUnitTest
 
       - name: Run lint
-        run: ./gradlew lintDebug
+        run: tools/ci/retry-on-plugin-error.sh ./gradlew lintDebug
 
       - name: Upload test reports
         if: always()
@@ -106,7 +106,7 @@ jobs:
           fi
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug
+        run: tools/ci/retry-on-plugin-error.sh ./gradlew assembleDebug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -139,7 +139,7 @@ jobs:
           cache-disabled: true
 
       - name: Build canonical unsigned release
-        run: tools/reproducible-builds/build-in-container.sh "$RUNNER_TEMP/release-${{ matrix.replica }}"
+        run: tools/ci/retry-on-plugin-error.sh tools/reproducible-builds/build-in-container.sh "$RUNNER_TEMP/release-${{ matrix.replica }}"
 
       - name: Upload build replica
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
