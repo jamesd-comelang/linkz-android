@@ -18,9 +18,11 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.bitchat.android.MainActivity
 import com.bitchat.android.R
 import com.bitchat.android.mesh.BluetoothMeshService
+import com.bitchat.android.nostr.NostrRelayManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -87,6 +89,7 @@ class MeshForegroundService : Service() {
     private lateinit var notificationManager: NotificationManagerCompat
     private lateinit var peerAvailabilityNotifier: PeerAvailabilityNotifier
     private var updateJob: Job? = null
+    private var notificationStateJob: Job? = null
     private val meshService: BluetoothMeshService?
         get() = MeshServiceHolder.meshService
     private val unifiedMeshService: com.bitchat.android.mesh.MeshService?
@@ -96,7 +99,7 @@ class MeshForegroundService : Service() {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + serviceJob)
     private var isInForeground: Boolean = false
     private var isShuttingDown: Boolean = false
-    private var lastNotifiedPeerCount: Int? = null
+    private var lastNotificationContent: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -140,6 +143,20 @@ class MeshForegroundService : Service() {
                     if (isInForeground) updateNotification(force = false)
                 }
         }
+
+        // Rebuild the notification when the #mesh heard set or the Nostr
+        // connection changes: the text shows the heard-peer count, or no
+        // count at all while any relay is connected (same rule as the #mesh
+        // header). The raw connected-peer count is deliberately not used.
+        notificationStateJob = scope.launch {
+            combine(
+                com.bitchat.android.services.AppStateStore.meshHeardPeers,
+                NostrRelayManager.shared.isConnected
+            ) { _, _ -> Unit }
+                .collect {
+                    if (isInForeground) updateNotification(force = false)
+                }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -155,6 +172,8 @@ class MeshForegroundService : Service() {
                 // Stop FGS and mesh cleanly
                 updateJob?.cancel()
                 updateJob = null
+                notificationStateJob?.cancel()
+                notificationStateJob = null
                 try { com.bitchat.android.services.MessageRouter.tryGetInstance()?.stopOutboxScheduler() } catch (_: Exception) { }
                 try { unifiedMeshService?.stopServices() ?: meshService?.stopServices() } catch (_: Exception) { }
                 try { MeshServiceHolder.clear() } catch (_: Exception) { }
@@ -168,6 +187,8 @@ class MeshForegroundService : Service() {
                 isShuttingDown = true
                 updateJob?.cancel()
                 updateJob = null
+                notificationStateJob?.cancel()
+                notificationStateJob = null
                 try { stopForeground(true) } catch (_: Exception) { }
                 clearMeshNotifications()
                 isInForeground = false
@@ -187,11 +208,10 @@ class MeshForegroundService : Service() {
             ACTION_UPDATE_NOTIFICATION -> {
                 // If we became eligible and are not in foreground yet, promote once
                 if (MeshServicePreferences.isBackgroundEnabled(true) && hasAllRequiredPermissions() && !isInForeground) {
-                    val count = getUnifiedActivePeerCount()
-                    val n = buildNotification(count)
-                    startForegroundCompat(n)
+                    val content = notificationContent()
+                    startForegroundCompat(buildNotification(content))
                     isInForeground = true
-                    lastNotifiedPeerCount = count
+                    lastNotificationContent = content
                 } else {
                     updateNotification(force = true)
                 }
@@ -206,11 +226,10 @@ class MeshForegroundService : Service() {
         // POST_NOTIFICATIONS is intentionally not an eligibility requirement: Android 13+
         // still allows foreground services and exposes them in the system task manager.
         if (MeshServicePreferences.isBackgroundEnabled(true) && hasAllRequiredPermissions() && !isInForeground) {
-            val count = getUnifiedActivePeerCount()
-            val notification = buildNotification(count)
-            startForegroundCompat(notification)
+            val content = notificationContent()
+            startForegroundCompat(buildNotification(content))
             isInForeground = true
-            lastNotifiedPeerCount = count
+            lastNotificationContent = content
         }
 
         return START_STICKY
@@ -238,18 +257,18 @@ class MeshForegroundService : Service() {
             clearMeshNotifications()
             return
         }
-        val count = getUnifiedActivePeerCount()
         if (MeshServicePreferences.isBackgroundEnabled(true) && hasAllRequiredPermissions()) {
-            if (lastNotifiedPeerCount != count) {
-                startForegroundCompat(buildNotification(count))
-                lastNotifiedPeerCount = count
+            val content = notificationContent()
+            if (lastNotificationContent != content) {
+                startForegroundCompat(buildNotification(content))
+                lastNotificationContent = content
             }
         } else if (force) {
             // If disabled and forced, make sure to remove any prior foreground state
             try { stopForeground(false) } catch (_: Exception) { }
             clearMeshNotifications()
             isInForeground = false
-            lastNotifiedPeerCount = null
+            lastNotificationContent = null
         }
     }
 
@@ -266,14 +285,6 @@ class MeshForegroundService : Service() {
         return hasBluetoothPermissions()
     }
 
-    private fun getUnifiedActivePeerCount(): Int {
-        return try {
-            unifiedMeshService?.getActivePeerCount() ?: meshService?.getActivePeerCount() ?: 0
-        } catch (_: Exception) {
-            0
-        }
-    }
-
     private fun hasBluetoothPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.BLUETOOTH_ADVERTISE) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -287,7 +298,23 @@ class MeshForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(activePeers: Int): Notification {
+    /**
+     * Current notification text. Shows the #mesh heard-peer count, and no
+     * count at all while any Nostr relay is connected (same rule as the
+     * #mesh header). Reading the heard set also prunes stale entries.
+     */
+    private fun notificationContent(): String {
+        val heardPeers = com.bitchat.android.services.AppStateStore.getMeshHeardPeers().size
+        val nostrConnected = NostrRelayManager.shared.isConnected.value
+        return meshNotificationContent(
+            heardPeers = heardPeers,
+            isNostrConnected = nostrConnected,
+            plainText = getString(R.string.mesh_service_notification_content_plain),
+            withPeersText = getString(R.string.mesh_service_notification_content, heardPeers)
+        )
+    }
+
+    private fun buildNotification(content: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this, 0, openIntent,
@@ -302,7 +329,6 @@ class MeshForegroundService : Service() {
         )
 
         val title = getString(R.string.app_name)
-        val content = getString(R.string.mesh_service_notification_content, activePeers)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
@@ -369,6 +395,8 @@ class MeshForegroundService : Service() {
     override fun onDestroy() {
         updateJob?.cancel()
         updateJob = null
+        notificationStateJob?.cancel()
+        notificationStateJob = null
         // Cancel the service coroutine scope to prevent leaks
         try { serviceJob.cancel() } catch (_: Exception) { }
         // Best-effort ensure we are not marked foreground
@@ -381,3 +409,16 @@ class MeshForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
+/**
+ * Picks the mesh foreground-service notification text. While any Nostr relay
+ * is connected the peer count is omitted entirely — the mesh status must not
+ * shout "0 peers" when Nostr is carrying the chat. Otherwise the text shows
+ * the #mesh heard-peer count. Pure so it is unit-testable without Android.
+ */
+internal fun meshNotificationContent(
+    heardPeers: Int,
+    isNostrConnected: Boolean,
+    plainText: String,
+    withPeersText: String
+): String = if (isNostrConnected) plainText else withPeersText

@@ -1,6 +1,7 @@
 package com.bitchat.android.services
 
 import com.bitchat.android.model.BitchatMessage
+import com.bitchat.android.model.BitchatMessageType
 import com.bitchat.android.spam.SpamFilter
 import kotlinx.coroutines.runBlocking
 
@@ -34,6 +35,15 @@ internal object IncomingMessageAdmission {
             }
 
             else -> {
+                // Ping-gated #mesh status (user rule 2026-12-08): only a plain
+                // text chat message (BLE MESSAGE 0x02) counts as a ping.
+                // Recorded here at admission — the single recording site, on
+                // transport workers — so the #mesh header and the mesh
+                // foreground-service notification share one heard set even
+                // with no UI alive. Spam-hidden messages never reach here.
+                if (message.type == BitchatMessageType.Message) {
+                    message.senderPeerID?.let { AppStateStore.recordMeshHeard(it) }
+                }
                 AppStateStore.addPublicMessage(message)
                 true
             }

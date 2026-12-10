@@ -1,4 +1,4 @@
-package com.bitchat.android.ui
+package com.bitchat.android.model
 
 import com.bitchat.android.util.AppConstants
 import org.junit.Assert.assertEquals
@@ -68,6 +68,15 @@ class MeshHeardTrackerTest {
     @Test
     fun `prune without any records is empty`() {
         val tracker = MeshHeardTracker()
+        assertTrue(tracker.prune(nowMs = 1_000L).isEmpty())
+    }
+
+    @Test
+    fun `clear drops every heard entry`() {
+        val tracker = MeshHeardTracker()
+        tracker.record("peerA", nowMs = 1_000L)
+        tracker.record("peerB", nowMs = 1_000L)
+        tracker.clear()
         assertTrue(tracker.prune(nowMs = 1_000L).isEmpty())
     }
 }

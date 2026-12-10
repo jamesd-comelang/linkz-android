@@ -4,6 +4,7 @@ import android.content.Context
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.MeshHeardTracker
 import com.bitchat.android.nostr.FriendRequest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +34,39 @@ object AppStateStore {
     // Connected peer IDs (mesh ephemeral IDs)
     private val _peers = MutableStateFlow<List<String>>(emptyList())
     val peers: StateFlow<List<String>> = _peers.asStateFlow()
+
+    // #mesh "heard" peers: distinct peers from whom a #mesh chat message
+    // (BLE MESSAGE 0x02) has arrived. This is the single process-wide heard
+    // set, shared by the #mesh header and the mesh foreground-service
+    // notification. Recording happens at message admission
+    // (IncomingMessageAdmission), which runs on transport workers even with
+    // no UI alive; BLE connects, scans, and ANNOUNCE heartbeats never add
+    // entries. User rule 2026-12-08.
+    private val meshHeardTracker = MeshHeardTracker()
+    private val _meshHeardPeers = MutableStateFlow<Set<String>>(emptySet())
+    val meshHeardPeers: StateFlow<Set<String>> = _meshHeardPeers.asStateFlow()
+
+    /** Records that [peerID] pinged us on #mesh with a chat message. */
+    fun recordMeshHeard(peerID: String, nowMs: Long = System.currentTimeMillis()) {
+        _meshHeardPeers.value = meshHeardTracker.record(peerID, nowMs)
+    }
+
+    /** Drops #mesh heard entries older than the stale-peer timeout. */
+    fun pruneMeshHeardPeers(nowMs: Long = System.currentTimeMillis()) {
+        _meshHeardPeers.value = meshHeardTracker.prune(nowMs)
+    }
+
+    /** Currently heard peers, after pruning stale entries. */
+    fun getMeshHeardPeers(nowMs: Long = System.currentTimeMillis()): Set<String> {
+        _meshHeardPeers.value = meshHeardTracker.heardPeerIDs(nowMs)
+        return _meshHeardPeers.value
+    }
+
+    /** Drops every #mesh heard entry. Used by tests and the panic wipe. */
+    fun clearMeshHeardPeers() {
+        meshHeardTracker.clear()
+        _meshHeardPeers.value = emptySet()
+    }
 
     // Public mesh timeline messages (non-channel)
     private val _publicMessages = MutableStateFlow<List<BitchatMessage>>(emptyList())
@@ -1005,6 +1039,7 @@ object AppStateStore {
             directPeerIdsByTransport.clear()
             _peers.value = emptyList()
             _directPeers.value = emptySet()
+            clearMeshHeardPeers()
             _publicMessages.value = emptyList()
             _privateMessages.value = emptyMap()
             _readPrivateMessageIDs.value = emptySet()

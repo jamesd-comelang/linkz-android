@@ -4,7 +4,6 @@ import com.bitchat.android.mesh.BluetoothMeshDelegate
 import com.bitchat.android.ui.NotificationTextUtils
 import com.bitchat.android.mesh.MeshService
 import com.bitchat.android.model.BitchatMessage
-import com.bitchat.android.model.BitchatMessageType
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.services.ContactDirectory
 import kotlinx.coroutines.CoroutineScope
@@ -118,12 +117,8 @@ class MeshDelegateHandler(
                 // Public mesh message (#mesh timeline): AppStateStore is the source of truth;
                 // avoid double-adding to UI state. Still run mention detection/notifications.
                 // Ping-gated #mesh status (user rule 2026-12-08): only a plain text chat
-                // message (BLE MESSAGE 0x02) counts as a ping. ANNOUNCE heartbeats never
-                // arrive here as messages, and file/voice messages (Audio/Image/File types)
-                // do not count.
-                if (message.type == BitchatMessageType.Message) {
-                    message.senderPeerID?.let { state.recordMeshHeard(it) }
-                }
+                // message (BLE MESSAGE 0x02) counts as a ping, recorded at message
+                // admission (IncomingMessageAdmission), not here.
                 checkAndTriggerMeshMentionNotification(message)
             }
             

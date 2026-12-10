@@ -1,4 +1,4 @@
-package com.bitchat.android.ui
+package com.bitchat.android.model
 
 import com.bitchat.android.util.AppConstants
 import java.util.concurrent.ConcurrentHashMap
@@ -15,6 +15,12 @@ import java.util.concurrent.ConcurrentHashMap
  * The tracker is pure Kotlin with no Android dependency so it is unit-testable
  * without Robolectric. Callers pass `nowMs` explicitly in tests; production
  * callers use the default wall clock.
+ *
+ * The single process-wide instance lives in [com.bitchat.android.services.AppStateStore],
+ * so the #mesh header and the mesh foreground-service notification share one
+ * heard set. Recording happens at message admission
+ * ([com.bitchat.android.services.IncomingMessageAdmission]), which runs on
+ * transport workers even with no UI alive.
  */
 class MeshHeardTracker {
 
@@ -45,4 +51,9 @@ class MeshHeardTracker {
 
     /** Currently heard peers, after pruning stale entries. */
     fun heardPeerIDs(nowMs: Long = System.currentTimeMillis()): Set<String> = prune(nowMs)
+
+    /** Drops every heard entry. Used by tests and the panic wipe. */
+    fun clear() {
+        lastHeardMsByPeer.clear()
+    }
 }

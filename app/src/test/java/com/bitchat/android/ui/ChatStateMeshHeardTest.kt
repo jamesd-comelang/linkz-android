@@ -1,19 +1,28 @@
 package com.bitchat.android.ui
 
+import com.bitchat.android.services.AppStateStore
 import kotlinx.coroutines.test.TestScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class ChatStateMeshHeardTest {
 
     private fun newState() = ChatState(scope = TestScope())
 
+    @Before
+    fun clearHeardPeers() {
+        // The heard set lives in the process-wide AppStateStore, shared by
+        // every ChatState; reset it so tests cannot leak peers into each other.
+        AppStateStore.clearMeshHeardPeers()
+    }
+
     @Test
     fun `recording a mesh ping adds the peer to the heard set`() {
         val state = newState()
         assertTrue(state.getMeshHeardPeersValue().isEmpty())
-        state.recordMeshHeard("peerA")
+        AppStateStore.recordMeshHeard("peerA")
         assertEquals(setOf("peerA"), state.getMeshHeardPeersValue())
     }
 
@@ -25,7 +34,7 @@ class ChatStateMeshHeardTest {
         state.pruneMeshHeardPeers()
         assertTrue(state.getMeshHeardPeersValue().isEmpty())
         // And a peer update must never add to a non-empty heard set either.
-        state.recordMeshHeard("peerA")
+        AppStateStore.recordMeshHeard("peerA")
         state.setConnectedPeers(listOf("peerA", "peerB", "peerC"))
         state.pruneMeshHeardPeers()
         assertEquals(setOf("peerA"), state.getMeshHeardPeersValue())
@@ -34,8 +43,8 @@ class ChatStateMeshHeardTest {
     @Test
     fun `pruning a fresh heard set keeps every peer`() {
         val state = newState()
-        state.recordMeshHeard("peerA")
-        state.recordMeshHeard("peerB")
+        AppStateStore.recordMeshHeard("peerA")
+        AppStateStore.recordMeshHeard("peerB")
         state.pruneMeshHeardPeers()
         assertEquals(setOf("peerA", "peerB"), state.getMeshHeardPeersValue())
     }

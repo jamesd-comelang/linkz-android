@@ -47,11 +47,12 @@ class ChatState(
 
     // #mesh "heard" peers: distinct peers from whom a #mesh chat message
     // (BLE MESSAGE 0x02) has arrived. BLE connects, scans, and ANNOUNCE
-    // heartbeats never add entries; entries expire on the stale-peer timeout
-    // (see MeshHeardTracker). User rule 2026-12-08.
-    private val meshHeardTracker = MeshHeardTracker()
-    private val _meshHeardPeers = MutableStateFlow<Set<String>>(emptySet())
-    val meshHeardPeers: StateFlow<Set<String>> = _meshHeardPeers.asStateFlow()
+    // heartbeats never add entries; entries expire on the stale-peer timeout.
+    // User rule 2026-12-08. The set itself lives in AppStateStore (single
+    // process-wide source of truth, shared with the mesh foreground-service
+    // notification); this state only mirrors it. Recording happens at message
+    // admission, not here.
+    val meshHeardPeers: StateFlow<Set<String>> = com.bitchat.android.services.AppStateStore.meshHeardPeers
 
     // Nostr relay connectivity, surfaced for the #mesh header hide rule:
     // the #mesh status must not show while relays are connected.
@@ -186,7 +187,7 @@ class ChatState(
     // Getters for internal state access
     fun getMessagesValue() = _messages.value
     fun getConnectedPeersValue() = _connectedPeers.value
-    fun getMeshHeardPeersValue() = _meshHeardPeers.value
+    fun getMeshHeardPeersValue() = com.bitchat.android.services.AppStateStore.getMeshHeardPeers()
     fun getIsNostrConnectedValue() = _isNostrConnected.value
     fun getNicknameValue() = _nickname.value
     fun getPrivateChatsValue() = _privateChats.value
@@ -238,14 +239,9 @@ class ChatState(
         _isConnected.value = connected
     }
 
-    /** Records that [peerID] pinged us on #mesh with a chat message. */
-    fun recordMeshHeard(peerID: String) {
-        _meshHeardPeers.value = meshHeardTracker.record(peerID)
-    }
-
     /** Drops #mesh heard entries older than the stale-peer timeout. */
     fun pruneMeshHeardPeers() {
-        _meshHeardPeers.value = meshHeardTracker.prune()
+        com.bitchat.android.services.AppStateStore.pruneMeshHeardPeers()
     }
 
     fun setIsNostrConnected(connected: Boolean) {
