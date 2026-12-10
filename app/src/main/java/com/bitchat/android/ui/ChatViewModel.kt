@@ -24,6 +24,8 @@ import com.bitchat.android.mesh.MeshService
 import com.bitchat.android.service.MeshServiceHolder
 import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.BitchatMessageType
+import com.bitchat.android.model.creatorJoinMessageText
+import com.bitchat.android.model.groupJoinSystemMessage
 import com.bitchat.android.nostr.FriendAcceptPayload
 import com.bitchat.android.nostr.FriendRequest
 import com.bitchat.android.nostr.FriendRequestDirection
@@ -979,6 +981,30 @@ class ChatViewModel(
     fun createGroup(name: String, inviteeNoiseKeyHexes: List<String>): com.bitchat.android.model.GroupRecord? {
         val record = groupKeyManager.createGroup(name, inviteeNoiseKeyHexes) ?: return null
         com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
+        // WeChat-style join system message: "You invited Alice, Bob to
+        // the group chat". The notice creates the group's Chats row — a
+        // group with no messages is otherwise invisible. Posted through
+        // the same durable funnel as the friend-accept notice.
+        viewModelScope.launch {
+            val invitedNames = inviteeNoiseKeyHexes
+                .map { it.trim().lowercase() }.distinct()
+                .map { noiseKeyHex ->
+                    ContactDirectory.resolve(noiseKeyHex).displayName
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Unknown"
+                }
+            val message = groupJoinSystemMessage(
+                record.groupId,
+                creatorJoinMessageText(invitedNames)
+            )
+            withContext(Dispatchers.Main) {
+                privateChatManager.handleIncomingPrivateMessageDurably(
+                    message = message,
+                    suppressUnread = true,
+                    origin = PrivateMessageOrigin.NOSTR
+                )
+            }
+        }
         return record
     }
 

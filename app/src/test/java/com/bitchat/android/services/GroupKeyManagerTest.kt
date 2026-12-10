@@ -384,6 +384,114 @@ class GroupKeyManagerTest {
         assertNull(manager.keyBytes(record.groupId, 1))
     }
 
+    // MARK: - Join system message: first-consume callback
+
+    // Fixture for the callback tests: a record owned by this device, so
+    // the bundle can be signed with the local key. (In production the
+    // callback fires on an invitee's device, where the owner is someone
+    // else; the consumer logic is identical — the callback fires on first
+    // store regardless of role.)
+    private fun ownerRecord(): GroupRecord {
+        val ownNoise = manager.ownNoiseKeyHex()!!
+        val ownNostr = manager.ownNostrPubkeyHex()!!
+        val ownSigning = manager.ownSigningKeyHex()!!
+        return GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "From Owner",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownNoise,
+            members = listOf(
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(fakeNoiseKey(0xC), "%064x".format(0xC1), "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+    }
+
+    private fun craftBundleJson(record: GroupRecord, keyBytes: ByteArray): String {
+        val encryption = EncryptionService(context)
+        val rosterHash = GroupChat.computeRosterHash(record, 1, 1)!!
+        val bundle = GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = 1,
+            keyHex = keyBytes.joinToString("") { "%02x".format(it) },
+            rosterRevision = 1L,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            previousKeyVersion = 0
+        ).withSignature { data -> encryption.signData(data) }!!
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature { data -> encryption.signData(data) }!!
+        return GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
+    }
+
+    private fun bundleContent(json: String): String =
+        GROUP_BUNDLE_DM_PREFIX + Base64.encodeToString(
+            json.toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+
+    @Test
+    fun `first bundle consume fires onFirstBundleConsumed exactly once`() {
+        val record = ownerRecord()
+        val content = bundleContent(craftBundleJson(record, ByteArray(32) { 9 }))
+        val fired = mutableListOf<GroupRecord>()
+        manager.onFirstBundleConsumed = { fired += it }
+
+        val senderPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(record.ownerNoiseKeyHex)
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+
+        assertEquals(1, fired.size)
+        assertEquals(record.groupId, fired[0].groupId)
+    }
+
+    @Test
+    fun `re-consumed bundle does not fire onFirstBundleConsumed again`() {
+        val record = ownerRecord()
+        val content = bundleContent(craftBundleJson(record, ByteArray(32) { 9 }))
+        val fired = mutableListOf<GroupRecord>()
+        manager.onFirstBundleConsumed = { fired += it }
+
+        val senderPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(record.ownerNoiseKeyHex)
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+
+        assertEquals(1, fired.size)
+    }
+
+    @Test
+    fun `dropped bundle does not fire onFirstBundleConsumed`() {
+        val record = ownerRecord()
+        val keyBytes = ByteArray(32) { 5 }
+        val keyHex = keyBytes.joinToString("") { "%02x".format(it) }
+        // Flip the key hex after signing: the signature must no longer
+        // verify, so the bundle is consumed (never rendered) but dropped.
+        val tamperedJson = craftBundleJson(record, keyBytes)
+            .replace(keyHex, "ff" + keyHex.drop(2))
+        val content = bundleContent(tamperedJson)
+        val fired = mutableListOf<GroupRecord>()
+        manager.onFirstBundleConsumed = { fired += it }
+
+        val senderPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(record.ownerNoiseKeyHex)
+        assertTrue(manager.tryConsumeBundle(senderPeerId, null, content))
+        assertNull(manager.getRecord(record.groupId))
+        assertTrue(fired.isEmpty())
+    }
+
     // MARK: - S2: add / remove members
 
     private fun createGroupWithAB(

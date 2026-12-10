@@ -125,6 +125,19 @@ class GroupKeyManager private constructor(
      */
     var controlEventPoster: ((GroupControlEvent) -> Boolean)? = null
 
+    /**
+     * Fired once when a bundle DM stores a group this device has never
+     * seen (first consume). Set by the process-owned Nostr layer
+     * (NostrBackgroundEventProcessor), which posts the WeChat-style join
+     * system message into the group conversation. Null until wired: no
+     * message is posted, the group still works. Re-consumed bundles (S2
+     * membership-change re-pushes) never fire this again, and a dropped
+     * bundle never fires it — the call site is the success path after
+     * saveRecord, guarded on the pre-save record being absent. Invoked
+     * synchronously on the consume thread; keep it non-blocking.
+     */
+    var onFirstBundleConsumed: ((GroupRecord) -> Unit)? = null
+
     private val dataManager = DataManager(appContext)
     private val identityStore = SecureIdentityStateManager(appContext)
     private val encryptionService = EncryptionService(appContext)
@@ -863,6 +876,17 @@ class GroupKeyManager private constructor(
         storeKeyVersion(record.groupId, bundle.keyVersion, keyBytes, bundle.rosterRevision)
         saveRecord(record)
         Log.d(TAG, "consumeBundle: stored ${record.groupId.take(16)}… v${bundle.keyVersion} rev ${record.rosterRevision}")
+        if (existing == null) {
+            // First time this device has seen this group: the UI layer
+            // posts the WeChat-style join system message. A failure to
+            // post it must never break bundle consumption — the group
+            // still works, the row just appears on the first real message.
+            try {
+                onFirstBundleConsumed?.invoke(record)
+            } catch (e: Exception) {
+                Log.w(TAG, "consumeBundle: join-message callback failed: ${e.message}")
+            }
+        }
         return true
     }
 

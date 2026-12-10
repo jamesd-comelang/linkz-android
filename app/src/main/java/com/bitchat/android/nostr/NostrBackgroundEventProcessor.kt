@@ -2,7 +2,10 @@ package com.bitchat.android.nostr
 
 import android.app.Application
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.groupJoinSystemMessage
+import com.bitchat.android.model.inviteeJoinMessageText
 import com.bitchat.android.services.AppStateStore
+import com.bitchat.android.services.ContactDirectory
 import com.bitchat.android.services.GroupKeyManager
 import com.bitchat.android.ui.ChatState
 import com.bitchat.android.ui.DataManager
@@ -98,6 +101,32 @@ internal class NostrBackgroundEventProcessor(
             // the first emission — during construction — is harmless.
             groupKeyManager.groupRecordsFlow.collect {
                 NostrBackgroundRuntime.refreshGroupSubscriptions()
+            }
+        }
+
+        // WeChat-style join system message: the first bundle consume for
+        // a group posts "<owner> invited you to the group chat" into the
+        // group conversation, which creates its Chats row. Wired here —
+        // not in a ViewModel — because bundles arrive while no Activity
+        // exists; this processor owns the application-scoped
+        // PrivateChatManager that writes durably to AppStateStore. The
+        // callback sits on the singleton manager, so mesh bundle consumes
+        // fire it too. First-consume-only is enforced by GroupKeyManager;
+        // the deterministic message ID dedups any simultaneous double post.
+        groupKeyManager.onFirstBundleConsumed = { record ->
+            scope.launch {
+                val ownerName = record.ownerEntry()?.noiseKeyHex
+                    ?.let { ContactDirectory.resolve(it).displayName }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Unknown"
+                privateChatManager.handleIncomingPrivateMessageDurably(
+                    message = groupJoinSystemMessage(
+                        record.groupId,
+                        inviteeJoinMessageText(ownerName)
+                    ),
+                    suppressUnread = true,
+                    origin = PrivateMessageOrigin.NOSTR
+                )
             }
         }
     }

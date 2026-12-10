@@ -552,4 +552,44 @@ class GroupChatTest {
         assertEquals(notice, decoded)
         assertNull(GroupChat.decodeRemovalNotice("not json"))
     }
+
+    @Test
+    fun `creator join message names one invitee`() {
+        assertEquals(
+            "You invited Alice to the group chat",
+            creatorJoinMessageText(listOf("Alice"))
+        )
+    }
+
+    @Test
+    fun `creator join message joins multiple invitees with commas`() {
+        assertEquals(
+            "You invited Alice, Bob, Carol to the group chat",
+            creatorJoinMessageText(listOf("Alice", "Bob", "Carol"))
+        )
+    }
+
+    @Test
+    fun `invitee join message names the owner`() {
+        assertEquals(
+            "Alice invited you to the group chat",
+            inviteeJoinMessageText("Alice")
+        )
+    }
+
+    @Test
+    fun `group join system message is a deterministic system message for the group`() {
+        val groupId = GroupChat.generateGroupId()
+        val message = groupJoinSystemMessage(groupId, "Alice invited you to the group chat")
+        assertEquals("group-join-$groupId", message.id)
+        assertEquals("system", message.sender)
+        assertEquals("Alice invited you to the group chat", message.content)
+        assertEquals(groupId, message.senderPeerID)
+        assertTrue(message.isPrivate)
+        assertFalse(message.isRelay)
+        // Same group, same ID every time: the dedup key.
+        assertEquals(message.id, groupJoinSystemMessage(groupId, "different text").id)
+        // Different group, different ID.
+        assertNotEquals(message.id, groupJoinSystemMessage(GroupChat.generateGroupId(), "Alice invited you to the group chat").id)
+    }
 }
