@@ -313,6 +313,84 @@ class ConversationSummaryTest {
         )
     }
 
+    // Live group names (option A): when the app holds the group's record,
+    // the record name beats the persisted display name, which is frozen at
+    // the last message insert and goes stale when the record changes with
+    // no message following (member removed, group renamed). Without a
+    // record the persisted name still wins, so unknown-record groups and
+    // DMs keep the existing precedence exactly.
+
+    @Test
+    fun `live group name beats stale persisted name`() {
+        assertEquals(
+            "Group Chat(2)",
+            resolveConversationDisplayName(
+                fallbackName = "Group Chat(2)",
+                connectedPeerID = null,
+                peerNicknames = emptyMap(),
+                resolvedContactName = null,
+                persistedDisplayName = "Group Chat(3)",
+                liveGroupName = "Group Chat(2)"
+            )
+        )
+    }
+
+    @Test
+    fun `renamed live group name beats persisted name`() {
+        assertEquals(
+            "Weekend Hike",
+            resolveConversationDisplayName(
+                fallbackName = "Weekend Hike",
+                connectedPeerID = null,
+                peerNicknames = emptyMap(),
+                resolvedContactName = null,
+                persistedDisplayName = "Group Chat(3)",
+                liveGroupName = "Weekend Hike"
+            )
+        )
+    }
+
+    @Test
+    fun `no live group name keeps persisted name`() {
+        assertEquals(
+            "Group Chat(3)",
+            resolveConversationDisplayName(
+                fallbackName = "Cruz",
+                connectedPeerID = null,
+                peerNicknames = emptyMap(),
+                resolvedContactName = null,
+                persistedDisplayName = "Group Chat(3)",
+                liveGroupName = null
+            )
+        )
+    }
+
+    @Test
+    fun `blank or Unknown live group name falls through to persisted name`() {
+        assertEquals(
+            "Group Chat(3)",
+            resolveConversationDisplayName(
+                fallbackName = "Group Chat(3)",
+                connectedPeerID = null,
+                peerNicknames = emptyMap(),
+                resolvedContactName = null,
+                persistedDisplayName = "Group Chat(3)",
+                liveGroupName = "Unknown"
+            )
+        )
+        assertEquals(
+            "Group Chat(3)",
+            resolveConversationDisplayName(
+                fallbackName = "Group Chat(3)",
+                connectedPeerID = null,
+                peerNicknames = emptyMap(),
+                resolvedContactName = null,
+                persistedDisplayName = "Group Chat(3)",
+                liveGroupName = "  "
+            )
+        )
+    }
+
     @Test
     fun `profile cache keys cover bare id and canonical conversation id`() {
         // A 64-hex Noise key resolves deterministically to its contact_

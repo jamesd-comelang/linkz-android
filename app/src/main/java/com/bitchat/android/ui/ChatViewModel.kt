@@ -397,6 +397,12 @@ class ChatViewModel(
                 }
             }
         }
+        // Live group names by conversation id, from the records the app
+        // holds. Used twice below: buildConversationSummaries takes it as
+        // the group display name, and resolveConversationDisplayName takes
+        // the per-row entry so a known-record group's live name beats its
+        // persisted name.
+        val groupNames = groupRecords.mapValues { (_, record) -> record.groupName }
         buildConversationSummaries(
             unreadConversationIDs = unreadConversationIDs,
             privateChats = chats,
@@ -408,7 +414,7 @@ class ChatViewModel(
             },
             persistedUnreadCounts = unreadCounts,
             audioDurations = audioDurations,
-            groupNames = groupRecords.mapValues { (_, record) -> record.groupName }
+            groupNames = groupNames
         ).map { summary ->
             val resolution = ContactDirectory.resolve(summary.conversationID)
             val resolvedNostrPubkey = summary.nostrPubkey
@@ -445,7 +451,13 @@ class ChatViewModel(
                     // or a bare peer id.
                     cachedProfileName = cachedNicknames[summary.conversationID],
                     resolvedContactName = resolution.displayName,
-                    persistedDisplayName = persistedDisplayName
+                    persistedDisplayName = persistedDisplayName,
+                    // Only non-null when the app holds this group's record:
+                    // the live record name then beats the persisted name,
+                    // so the list refreshes on removal/rename with no
+                    // message following. Unknown-record groups and DMs
+                    // keep the persisted name.
+                    liveGroupName = groupNames[summary.conversationID]
                 ),
                 nostrPubkey = resolvedNostrPubkey,
                 transport = if (resolvedNostrPubkey != null) {

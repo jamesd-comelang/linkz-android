@@ -165,7 +165,14 @@ internal fun resolveConversationDisplayName(
     // sync). Beats the favorite/persisted names, which are frozen at the
     // time the friend was added; loses to a live Bluetooth nickname, which
     // is the same value from the same peer over the live transport.
-    cachedProfileName: String? = null
+    cachedProfileName: String? = null,
+    // Live name from the group record, only when the conversation is a
+    // group the app holds a record for. Beats the persisted display name,
+    // which is frozen at the last message insert and goes stale when the
+    // record changes with no message following (member removed, group
+    // renamed). Null for DMs and for groups with no record, so those keep
+    // the existing precedence exactly.
+    liveGroupName: String? = null
 ): String {
     fun String?.usableName(): String? = this?.takeUnless {
         it.isBlank() || it.equals("Unknown", ignoreCase = true)
@@ -182,6 +189,7 @@ internal fun resolveConversationDisplayName(
     return liveName.usableName()
         ?: cachedProfileName.usableName()
         ?: resolvedContactName.usableName()
+        ?: liveGroupName.usableName()
         ?: persistedDisplayName.usableName()
         ?: fallbackName
 }
