@@ -141,7 +141,9 @@ data class GroupAnnouncement(
 /**
  * The authoritative group state. Pending invitees are NOT roster members and
  * never appear here. Removed/left entries stay as tombstones for historical
- * authorization and are never re-authorized to send or receive keys.
+ * authorization. A removed member may be added back by the owner: the
+ * tombstone flips to ACTIVE with a fresh key rotation (they hold keys only
+ * from the re-join onward) and their removal cutoff is cleared.
  * [removalCutoffs] records, per removed member's Noise key hex (lowercase),
  * the highest per-sender sequence the owner had observed when that member
  * was removed (plan §1.4 sequence cutoff, decided 2026-12-09): a receiver

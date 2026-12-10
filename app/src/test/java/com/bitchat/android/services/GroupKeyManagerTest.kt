@@ -17,6 +17,7 @@ import com.bitchat.android.model.GroupOutboxEntry
 import com.bitchat.android.model.GroupRecord
 import com.bitchat.android.model.GroupRemovalNotice
 import com.bitchat.android.model.GroupRole
+import com.bitchat.android.model.groupDefaultName
 import com.bitchat.android.model.GroupJoinPayload
 import com.bitchat.android.ui.DataManager
 import com.google.gson.Gson
@@ -688,6 +689,132 @@ class GroupKeyManagerTest {
         manager.addMember(record.groupId, keyC)
         val after = manager.addCandidates(record.groupId).map { it.noiseKeyHex }.toSet()
         assertEquals(setOf(keyD), after)
+    }
+
+    @Test
+    fun `addCandidates lists a removed member again but never an active member`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyA = fakeNoiseKey(0xA)
+        val keyB = fakeNoiseKey(0xB)
+
+        manager.removeMember(record.groupId, keyB)
+        val candidates = manager.addCandidates(record.groupId).map { it.noiseKeyHex }.toSet()
+        assertTrue(keyB in candidates)
+        assertFalse(keyA in candidates)
+        assertFalse(manager.ownNoiseKeyHex()!! in candidates)
+    }
+
+    @Test
+    fun `addMember re-adds a removed member with a fresh key and the full default name`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val keyA = fakeNoiseKey(0xA)
+        val keyB = fakeNoiseKey(0xB)
+        addMutualFavorite(keyA, "%064x".format(0xA1), "Alice")
+        addMutualFavorite(keyB, "%064x".format(0xB1), "Bob")
+        manager.dmSender = GroupKeyManager.DmSender { content, toPeerID, nickname, messageId ->
+            sent += Triple(content, toPeerID, nickname)
+            true
+        }
+        manager.controlEventPoster = { event ->
+            posted += event
+            true
+        }
+        val record = manager.createGroup(groupDefaultName(3), listOf(keyA, keyB))!!
+        assertEquals("Group Chat(3)", record.groupName)
+        // The owner had observed 5 sequences from B under v1: the cutoff.
+        DataManager(context).saveGroupHighestSequences(
+            mapOf(GroupKeyManager.replayPersistenceKey(record.groupId, keyB, 1) to 5L)
+        )
+        val removed = manager.removeMember(record.groupId, keyB)!!
+        assertEquals("Group Chat(2)", removed.groupName)
+        assertEquals(GroupMemberStatus.REMOVED, removed.memberForNoiseKey(keyB)!!.status)
+        assertEquals(5L, removed.removalCutoffFor(keyB))
+        sent.clear()
+        posted.clear()
+
+        val readded = manager.addMember(record.groupId, keyB)
+        assertNotNull(readded)
+        readded!!
+        assertEquals(3, readded.members.size) // no duplicate entry
+        assertEquals(3L, readded.rosterRevision)
+        assertEquals(2L, readded.controlSequence)
+        assertEquals("Group Chat(3)", readded.groupName)
+        val bob = readded.memberForNoiseKey(keyB)!!
+        assertEquals(GroupMemberStatus.ACTIVE, bob.status)
+        assertEquals(3, bob.seq) // same roster slot as before
+        assertNull(readded.removalCutoffFor(keyB))
+        assertTrue(readded.removalCutoffs.isEmpty())
+
+        // The key rotated to v3; v2 retained, v1 pruned.
+        assertNotNull(manager.keyBytes(record.groupId, 3))
+        assertNotNull(manager.keyBytes(record.groupId, 2))
+        assertNull(manager.keyBytes(record.groupId, 1))
+        assertEquals(setOf(2, 3), manager.retainedKeyVersions(record.groupId))
+
+        // Bundle DM to the active members except the owner: A and B. No removal notice.
+        val bundles = sent.filter { it.first.startsWith(GROUP_BUNDLE_DM_PREFIX) }
+        val notices = sent.filter { it.first.startsWith(GROUP_REMOVAL_DM_PREFIX) }
+        assertEquals(2, bundles.size)
+        assertTrue(notices.isEmpty())
+        val peerA = ContactIdentityResolver.peerIdForNoiseKeyHex(keyA)
+        val peerB = ContactIdentityResolver.peerIdForNoiseKeyHex(keyB)
+        assertEquals(setOf(peerA, peerB), bundles.map { it.second }.toSet())
+        // The pushed bundle is v3, matches the new roster hash, and its
+        // snapshot carries the re-added member ACTIVE with no cutoff.
+        for ((content, _, _) in bundles) {
+            val payload = GroupChat.decodeJoinPayload(
+                String(Base64.decode(content.removePrefix(GROUP_BUNDLE_DM_PREFIX), Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+            )!!
+            assertEquals(3, payload.bundle.keyVersion)
+            assertEquals(GroupChat.computeRosterHash(readded, 1, 3), payload.bundle.rosterHash)
+            val snapshotRecord = GroupChat.decodeRecord(payload.snapshot.deltaJson!!)!!
+            assertEquals(GroupMemberStatus.ACTIVE, snapshotRecord.memberForNoiseKey(keyB)!!.status)
+            assertTrue(snapshotRecord.removalCutoffs.isEmpty())
+        }
+
+        // One roster-delta control event, v3, naming only the re-added member.
+        assertEquals(1, posted.size)
+        val event = posted[0]
+        assertEquals(GroupControlEvent.ACTION_ROSTER_DELTA, event.action)
+        assertEquals(3L, event.rosterRevision)
+        assertEquals(3, event.currentKeyVersion)
+        val delta = GroupChat.decodeRosterDelta(event.deltaJson)!!
+        assertEquals(listOf(keyB), delta.added.map { it.noiseKeyHex })
+        assertTrue(delta.removed.isEmpty())
+    }
+
+    @Test
+    fun `re-added member consuming the re-add bundle holds only the new key`() {
+        val sent = mutableListOf<Triple<String, String, String>>()
+        val posted = mutableListOf<GroupControlEvent>()
+        val record = createGroupWithAB(sent, posted)
+        val keyB = fakeNoiseKey(0xB)
+        manager.removeMember(record.groupId, keyB)
+        sent.clear()
+        posted.clear()
+        manager.addMember(record.groupId, keyB)
+        val readdBundle = sent.first { it.first.startsWith(GROUP_BUNDLE_DM_PREFIX) }.first
+
+        // The removed member's client deleted the group on the removal
+        // notice: record, keys, transcript, and outbox gone. Simulate
+        // that local wipe, then consume the re-add bundle as a fresh join.
+        manager.deleteGroupLocally(record.groupId)
+        assertNull(manager.getRecord(record.groupId))
+        assertNull(manager.keyBytes(record.groupId, 3))
+
+        val ownerPeerId = ContactIdentityResolver.peerIdForNoiseKeyHex(manager.ownNoiseKeyHex()!!)
+        assertTrue(manager.tryConsumeBundle(ownerPeerId, null, readdBundle))
+        val stored = manager.getRecord(record.groupId)!!
+        assertEquals(GroupMemberStatus.ACTIVE, stored.memberForNoiseKey(keyB)!!.status)
+        assertTrue(stored.removalCutoffs.isEmpty())
+        // Only the re-join key: the pre-removal keys are gone.
+        assertEquals(setOf(3), manager.retainedKeyVersions(record.groupId))
+        assertNotNull(manager.keyBytes(record.groupId, 3))
+        assertNull(manager.keyBytes(record.groupId, 2))
+        assertNull(manager.keyBytes(record.groupId, 1))
     }
 
     @Test

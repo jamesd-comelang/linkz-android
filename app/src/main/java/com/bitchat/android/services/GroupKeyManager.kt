@@ -455,14 +455,14 @@ class GroupKeyManager private constructor(
 
     // MARK: - Add / remove members (S2; instant-add, contacts only, plan v13/v14)
 
-    /** One contact the owner may add: a mutual favorite with a Nostr pubkey, not already on the roster. */
+    /** One contact the owner may add: a mutual favorite with a Nostr pubkey, not already an active member. */
     data class AddCandidate(val noiseKeyHex: String, val displayName: String)
 
     /**
      * Contacts the owner may add to [groupId]: mutual favorites with a
-     * known Nostr pubkey, excluding anyone already on the roster in any
-     * status (a removed member is never re-authorized) and the owner.
-     * Sorted by display name. Never throws.
+     * known Nostr pubkey, excluding active members (the owner is active,
+     * so they are excluded too). A removed member appears again — the
+     * owner may add them back. Sorted by display name. Never throws.
      */
     fun addCandidates(groupId: String): List<AddCandidate> {
         val record = getRecord(groupId) ?: return emptyList()
@@ -470,7 +470,7 @@ class GroupKeyManager private constructor(
             FavoritesPersistenceService.shared.getMutualFavorites()
                 .filter { it.peerNostrPublicKey != null }
                 .map { rel -> ContactIdentityResolver.noiseKeyHex(rel.peerNoisePublicKey) to rel }
-                .filter { (noiseHex, _) -> record.memberForNoiseKey(noiseHex) == null }
+                .filter { (noiseHex, _) -> record.memberForNoiseKey(noiseHex)?.status != GroupMemberStatus.ACTIVE }
                 .map { (noiseHex, rel) ->
                     AddCandidate(
                         noiseHex,
@@ -487,9 +487,16 @@ class GroupKeyManager private constructor(
      * Owner adds a contact as a member — in immediately, no accept step
      * (instant-add, plan v14). Requires: this device is the owner, the
      * group is active, the contact is a mutual favorite with a Nostr
-     * pubkey, the contact is not already on the roster in any status, and
-     * the group is below the 500-member cap. Returns the new record, or
+     * pubkey, the contact is not already an ACTIVE member, and a new
+     * member fits below the 500-member cap. Returns the new record, or
      * null when validation, signing, or hashing fails.
+     *
+     * A REMOVED member may be added back (WeChat allows re-adding
+     * anyone): their tombstone flips back to ACTIVE in place — same
+     * roster slot (seq), fresh joinedAt — their removal cutoff is
+     * cleared, and the key rotates like any other add, so the re-added
+     * member only ever holds keys from their re-join onward. A re-add
+     * consumes no new roster slot, so the cap does not block it.
      *
      * The add is atomic with the key rotation + roster publish in one
      * rosterRevision bump: the key rotates (a new member only ever holds
@@ -511,11 +518,12 @@ class GroupKeyManager private constructor(
             return null
         }
         val contact = contactNoiseKeyHex.trim().lowercase()
-        if (record.memberForNoiseKey(contact) != null) {
-            Log.w(TAG, "addMember: ${contact.take(8)}… is already on the roster")
+        val existing = record.memberForNoiseKey(contact)
+        if (existing?.status == GroupMemberStatus.ACTIVE) {
+            Log.w(TAG, "addMember: ${contact.take(8)}… is already an active member")
             return null
         }
-        if (record.members.size >= GROUP_MAX_MEMBERS) {
+        if (existing == null && record.members.size >= GROUP_MAX_MEMBERS) {
             Log.w(TAG, "addMember: group is at the 500-member cap")
             return null
         }
@@ -523,24 +531,48 @@ class GroupKeyManager private constructor(
             Log.w(TAG, "addMember: ${contact.take(8)}… is not a contact")
             return null
         }
-        val contactNostr = contactNostrPubkeyHex(contact) ?: run {
+        // A re-add keeps the tombstone's Nostr pubkey when the contact
+        // record has none on file; a fresh add has no fallback, so it
+        // still fails without one.
+        val contactNostr = contactNostrPubkeyHex(contact) ?: existing?.nostrPubkeyHex ?: run {
             Log.w(TAG, "addMember: ${contact.take(8)}… has no Nostr pubkey")
             return null
         }
-        val newMember = GroupMember(
-            noiseKeyHex = contact,
-            nostrPubkeyHex = contactNostr,
-            // Ed25519 signing key unknown until the fromSigningKey binding
-            // exists (still [his call], S5). Empty means unknown.
-            ed25519SigningKeyHex = "",
-            role = GroupRole.MEMBER,
-            status = GroupMemberStatus.ACTIVE,
-            joinedAt = System.currentTimeMillis(),
-            seq = (record.members.maxOfOrNull { it.seq } ?: 0) + 1
-        )
+        val newMember = if (existing != null) {
+            // Re-add: flip the tombstone back to ACTIVE in place. The
+            // member keeps their roster slot (seq) and signing key; the
+            // Nostr pubkey refreshes from the contact record when known.
+            existing.copy(
+                status = GroupMemberStatus.ACTIVE,
+                joinedAt = System.currentTimeMillis(),
+                nostrPubkeyHex = contactNostr
+            )
+        } else {
+            GroupMember(
+                noiseKeyHex = contact,
+                nostrPubkeyHex = contactNostr,
+                // Ed25519 signing key unknown until the fromSigningKey binding
+                // exists (still [his call], S5). Empty means unknown.
+                ed25519SigningKeyHex = "",
+                role = GroupRole.MEMBER,
+                status = GroupMemberStatus.ACTIVE,
+                joinedAt = System.currentTimeMillis(),
+                seq = (record.members.maxOfOrNull { it.seq } ?: 0) + 1
+            )
+        }
+        val newMembers = if (existing != null) {
+            record.members.map { member ->
+                if (member.noiseKeyHex.equals(contact, ignoreCase = true)) newMember else member
+            }
+        } else {
+            record.members + newMember
+        }
         val newRecord = syncDefaultGroupName(
             record.copy(
-                members = record.members + newMember,
+                members = newMembers,
+                // A re-added member is a member again: the sequence cutoff
+                // must not apply to them. For a fresh add this is a no-op.
+                removalCutoffs = record.removalCutoffs - contact,
                 rosterRevision = record.rosterRevision + 1,
                 controlSequence = record.controlSequence + 1
             )

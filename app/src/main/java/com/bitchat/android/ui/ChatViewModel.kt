@@ -1010,8 +1010,9 @@ class ChatViewModel(
 
     /**
      * Contacts the owner may add to [groupId] (mutual favorites with a
-     * Nostr pubkey, not already on the roster). Empty for a non-owner —
-     * the picker only opens for the owner.
+     * Nostr pubkey, not already an active member — a removed member may
+     * be added back). Empty for a non-owner — the picker only opens for
+     * the owner.
      */
     fun groupAddCandidates(groupId: String): List<com.bitchat.android.services.GroupKeyManager.AddCandidate> {
         val record = groupKeyManager.getRecord(groupId) ?: return emptyList()
