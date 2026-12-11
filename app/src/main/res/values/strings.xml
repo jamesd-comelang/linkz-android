@@ -66,11 +66,11 @@
   <string name="notification_more_locations">and %1$d more locations</string>
   <string name="notification_and_more">and %1$d more</string>
 
-  <!-- Mesh Service Foreground Notification -->
-  <string name="mesh_service_channel_name">Mesh Background Service</string>
-  <string name="mesh_service_channel_desc">Keeps the Bluetooth mesh running in the background</string>
-    <string name="mesh_service_notification_content">Mesh running — %1$d peers</string>
-    <string name="mesh_service_notification_content_plain">Mesh running</string>
+  <!-- Background connection foreground notification -->
+  <string name="mesh_service_channel_name">Background connection</string>
+  <string name="mesh_service_channel_desc">Keeps LinkZ connected so messages arrive in the background</string>
+    <string name="mesh_service_notification_content">Waiting for messages · %1$d nearby</string>
+    <string name="mesh_service_notification_content_plain">Waiting for messages</string>
 
   <!-- Favorites accessibility -->
   <string name="cd_add_favorite">Add to favorites</string>
