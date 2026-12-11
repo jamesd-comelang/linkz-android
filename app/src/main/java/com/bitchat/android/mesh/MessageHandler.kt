@@ -143,6 +143,9 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
                 com.bitchat.android.model.NoisePayloadType.PRIVATE_MESSAGE -> {
                     // Decode TLV private message exactly like iOS
                     val privateMessage = com.bitchat.android.model.PrivateMessagePacket.decode(noisePayload.data)
+                    if (privateMessage == null) {
+                        Log.w(TAG, "Mesh DM dropped: private message decode failed (${noisePayload.data.size} bytes)")
+                    }
                     if (privateMessage != null) {
                         // Handle favorite/unfavorite notifications embedded as PMs
                         val pmContent = privateMessage.content

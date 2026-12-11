@@ -439,9 +439,23 @@ class GroupKeyManager private constructor(
         val payloadJson = GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
         val content = GROUP_BUNDLE_DM_PREFIX +
             Base64.encodeToString(payloadJson.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
+        // Success lines too, not only failures: a blank pushBundle search
+        // after a re-add must mean the push never ran. "Accepted" is the
+        // router's verdict (mesh / Nostr / queued); the router logs the
+        // route itself under its own tag.
+        Log.d(
+            TAG,
+            "pushBundle: ${record.groupId.take(16)}… rev ${record.rosterRevision} " +
+                "v${bundle.keyVersion}, ${content.length} chars, " +
+                "to ${record.activeMembers().size - 1} members"
+        )
         for (member in record.activeMembers()) {
             if (member.noiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true)) continue
-            val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex) ?: continue
+            val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+            if (peerId == null) {
+                Log.w(TAG, "pushBundle: no peer ID for member ${member.noiseKeyHex.take(8)}…; skipped")
+                continue
+            }
             val nickname = contactNickname(member.noiseKeyHex) ?: ""
             val sent = try {
                 sender.send(content, peerId, nickname, UUID.randomUUID().toString())
@@ -449,7 +463,11 @@ class GroupKeyManager private constructor(
                 Log.w(TAG, "pushBundle: send to ${peerId.take(8)}… threw: ${e.message}")
                 false
             }
-            if (!sent) Log.w(TAG, "pushBundle: DM to ${peerId.take(8)}… was dropped (no route)")
+            if (sent) {
+                Log.d(TAG, "pushBundle: DM to ${peerId.take(8)}… accepted by router")
+            } else {
+                Log.w(TAG, "pushBundle: DM to ${peerId.take(8)}… was dropped (no route)")
+            }
         }
     }
 
@@ -804,7 +822,11 @@ class GroupKeyManager private constructor(
             Log.w(TAG, "sendRemovalNotice: send to ${peerId.take(8)}… threw: ${e.message}")
             false
         }
-        if (!sent) Log.w(TAG, "sendRemovalNotice: DM to ${peerId.take(8)}… was dropped (no route)")
+        if (sent) {
+            Log.d(TAG, "sendRemovalNotice: DM to ${peerId.take(8)}… accepted by router (${content.length} chars)")
+        } else {
+            Log.w(TAG, "sendRemovalNotice: DM to ${peerId.take(8)}… was dropped (no route)")
+        }
     }
 
     // MARK: - Consume a bundle DM (GroupBundleConsumer)
@@ -826,6 +848,13 @@ class GroupKeyManager private constructor(
         content: String
     ): Boolean {
         if (!content.startsWith(GROUP_BUNDLE_DM_PREFIX)) return false
+        // Entry line before any check: a blank consumeBundle search must
+        // mean no bundle DM was ever detected on this phone.
+        Log.d(
+            TAG,
+            "consumeBundle: received bundle DM (${content.length} chars) via " +
+                if (senderNostrPubkeyHex != null) "nostr" else "mesh"
+        )
         val payload = try {
             val encoded = content.removePrefix(GROUP_BUNDLE_DM_PREFIX)
             val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)
@@ -945,6 +974,11 @@ class GroupKeyManager private constructor(
         content: String
     ): Boolean {
         if (!content.startsWith(GROUP_REMOVAL_DM_PREFIX)) return false
+        Log.d(
+            TAG,
+            "consumeRemovalNotice: received removal notice DM (${content.length} chars) via " +
+                if (senderNostrPubkeyHex != null) "nostr" else "mesh"
+        )
         val notice = try {
             val encoded = content.removePrefix(GROUP_REMOVAL_DM_PREFIX)
             val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)

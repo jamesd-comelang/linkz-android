@@ -128,12 +128,21 @@ data class PrivateMessagePacket(
 ) : Parcelable {
 
     /**
-     * TLV types matching iOS implementation exactly
+     * TLV types matching iOS implementation exactly, plus one Linkz
+     * extension: CONTENT_LONG carries content over 255 bytes with a
+     * 2-byte big-endian length. The original 1-byte length silently
+     * capped every private message at 255 bytes, which made group
+     * key-bundle DMs (kilobytes of base64) unencodable on both the
+     * mesh and Nostr paths — they died at encode, before any send.
+     * Short content still encodes byte-identically to iOS; a client
+     * without CONTENT_LONG rejects the unknown TLV type and drops
+     * the message, exactly as it drops over-long content today.
      */
     private enum class TLVType(val value: UByte) {
         MESSAGE_ID(0x00u),
-        CONTENT(0x01u);
-        
+        CONTENT(0x01u),
+        CONTENT_LONG(0x02u);
+
         companion object {
             fun fromValue(value: UByte): TLVType? {
                 return values().find { it.value == value }
@@ -148,24 +157,32 @@ data class PrivateMessagePacket(
     fun encode(): ByteArray? {
         val messageIDData = messageID.toByteArray(Charsets.UTF_8)
         val contentData = content.toByteArray(Charsets.UTF_8)
-        
-        // Check size limits (TLV length field is 1 byte = max 255)
-        if (messageIDData.size > 255 || contentData.size > 255) {
+
+        // Message ID keeps the 1-byte TLV length (max 255). Content
+        // over 255 bytes uses CONTENT_LONG with a 2-byte length
+        // (max 65535); anything larger cannot be encoded.
+        if (messageIDData.size > 255 || contentData.size > 65535) {
             return null
         }
-        
+
         val result = mutableListOf<Byte>()
-        
+
         // TLV for messageID
         result.add(TLVType.MESSAGE_ID.value.toByte())
         result.add(messageIDData.size.toByte())
         result.addAll(messageIDData.toList())
-        
+
         // TLV for content
-        result.add(TLVType.CONTENT.value.toByte())
-        result.add(contentData.size.toByte())
+        if (contentData.size <= 255) {
+            result.add(TLVType.CONTENT.value.toByte())
+            result.add(contentData.size.toByte())
+        } else {
+            result.add(TLVType.CONTENT_LONG.value.toByte())
+            result.add((contentData.size shr 8).toByte())
+            result.add((contentData.size and 0xFF).toByte())
+        }
         result.addAll(contentData.toList())
-        
+
         return result.toByteArray()
     }
     
@@ -183,23 +200,33 @@ data class PrivateMessagePacket(
                 val typeValue = data[offset].toUByte()
                 val type = TLVType.fromValue(typeValue) ?: return null
                 offset += 1
-                
-                // Read TLV length
-                val length = data[offset].toUByte().toInt()
-                offset += 1
-                
+
+                // Read TLV length: 1 byte, or 2 bytes big-endian for
+                // CONTENT_LONG.
+                val length = if (type == TLVType.CONTENT_LONG) {
+                    if (offset + 2 > data.size) return null
+                    val len = (data[offset].toUByte().toInt() shl 8) or
+                        data[offset + 1].toUByte().toInt()
+                    offset += 2
+                    len
+                } else {
+                    val len = data[offset].toUByte().toInt()
+                    offset += 1
+                    len
+                }
+
                 // Check bounds
                 if (offset + length > data.size) return null
-                
+
                 // Read TLV value
                 val value = data.copyOfRange(offset, offset + length)
                 offset += length
-                
+
                 when (type) {
                     TLVType.MESSAGE_ID -> {
                         messageID = String(value, Charsets.UTF_8)
                     }
-                    TLVType.CONTENT -> {
+                    TLVType.CONTENT, TLVType.CONTENT_LONG -> {
                         content = String(value, Charsets.UTF_8)
                     }
                 }

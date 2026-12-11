@@ -87,7 +87,10 @@ object NostrEmbeddedBitChat {
         try {
             // TLV-encode the private message
             val pm = PrivateMessagePacket(messageID = messageID, content = content)
-            val tlv = pm.encode() ?: return null
+            val tlv = pm.encode() ?: run {
+                Log.e(TAG, "PM content too large to encode (${content.length} chars); not sent")
+                return null
+            }
             
             // Prefix with NoisePayloadType
             val payload = ByteArray(1 + tlv.size)
@@ -203,7 +206,10 @@ object NostrEmbeddedBitChat {
     ): String? {
         try {
             val pm = PrivateMessagePacket(messageID = messageID, content = content)
-            val tlv = pm.encode() ?: return null
+            val tlv = pm.encode() ?: run {
+                Log.e(TAG, "PM content too large to encode (${content.length} chars); not sent")
+                return null
+            }
             
             val payload = ByteArray(1 + tlv.size)
             payload[0] = NoisePayloadType.PRIVATE_MESSAGE.value.toByte()
