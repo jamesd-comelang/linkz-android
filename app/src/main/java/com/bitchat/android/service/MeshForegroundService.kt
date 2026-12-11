@@ -30,7 +30,11 @@ import kotlinx.coroutines.launch
 class MeshForegroundService : Service() {
 
     companion object {
-        private const val CHANNEL_ID = "bitchat_mesh_service"
+        // Versioned channel id: a channel's importance is frozen at creation,
+        // so quieting the notification needs a new id. The legacy channel is
+        // deleted in createChannel().
+        private const val CHANNEL_ID = "linkz_mesh_service_v2"
+        private const val LEGACY_CHANNEL_ID = "bitchat_mesh_service"
         private const val NOTIFICATION_ID = 10001
 
         const val ACTION_START = "com.bitchat.android.service.START"
@@ -330,13 +334,24 @@ class MeshForegroundService : Service() {
 
         val title = getString(R.string.app_name)
 
+        // Android requires a visible notification for a foreground service,
+        // so this cannot be removed outright while the mesh runs in the
+        // background. Make it as quiet as the platform allows instead:
+        // secret on a secure lock screen, silent, no timestamp, no badge,
+        // collapsed under the shade's silent heading. Message notifications
+        // are untouched on their own channels.
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(content)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setShowWhen(false)
+            .setLocalOnly(true)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_NONE)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(pendingIntent)
             // Add an action button that appears when notification is expanded
@@ -350,16 +365,22 @@ class MeshForegroundService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // Retire the old, more visible channel. Existing installs keep a
+            // channel's importance after creation, so the quiet settings
+            // above only take effect on the new channel id.
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.mesh_service_channel_name),
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
                 description = getString(R.string.mesh_service_channel_desc)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .createNotificationChannel(channel)
+            manager.createNotificationChannel(channel)
         }
     }
 
