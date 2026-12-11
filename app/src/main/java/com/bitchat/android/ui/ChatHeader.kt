@@ -353,7 +353,11 @@ fun ConversationHeader(
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier,
     onTitleClick: (() -> Unit)? = null,
-    menuItems: List<ConversationHeaderMenuItem> = emptyList()
+    menuItems: List<ConversationHeaderMenuItem> = emptyList(),
+    // When set, tapping "..." runs this directly and shows no menu.
+    // WeChat opens the group Chat Info page straight from "...", so group
+    // chats pass their Chat Info opener here instead of a one-item menu.
+    onMoreClick: (() -> Unit)? = null
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var menuExpanded by remember { mutableStateOf(false) }
@@ -408,7 +412,9 @@ fun ConversationHeader(
 
         Box {
             HeaderIconButton(
-                onClick = { menuExpanded = true },
+                onClick = {
+                    if (onMoreClick != null) onMoreClick() else menuExpanded = true
+                },
                 contentDescription = stringResource(R.string.cd_more_options)
             ) {
                 Icon(
@@ -418,18 +424,20 @@ fun ConversationHeader(
                     tint = colorScheme.onSurface
                 )
             }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false }
-            ) {
-                menuItems.forEach { item ->
-                    DropdownMenuItem(
-                        text = { Text(item.label) },
-                        onClick = {
-                            menuExpanded = false
-                            item.onClick()
-                        }
-                    )
+            if (onMoreClick == null) {
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    menuItems.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text(item.label) },
+                            onClick = {
+                                menuExpanded = false
+                                item.onClick()
+                            }
+                        )
+                    }
                 }
             }
         }

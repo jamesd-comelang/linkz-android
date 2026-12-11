@@ -1908,17 +1908,10 @@ fun PrivateChatContent(
                 // state stays visible in the verification sheet itself.
                 val dismiss = LocalSheetDismiss.current
                 val headerMenuItems = buildList {
-                    // Groups: Chat Info screen (S8). Member add/remove
-                    // moved into its member strip; non-owners see the
-                    // same screen without the +/− boxes.
-                    if (isGroup) {
-                        add(
-                            ConversationHeaderMenuItem(
-                                label = "Chat Info",
-                                onClick = { viewModel.showGroupChatInfo(peerID) }
-                            )
-                        )
-                    }
+                    // Groups have no menu at all: "..." opens the Chat
+                    // Info screen directly (WeChat behavior), so there is
+                    // no Chat Info item and no Close item here — the back
+                    // arrow dismisses.
                     // Groups have no favorite star and no Noise verification:
                     // membership is the roster, not a 1:1 relationship.
                     if (!isGroup) {
@@ -1939,13 +1932,13 @@ fun PrivateChatContent(
                                 )
                             )
                         }
-                    }
-                    add(
-                        ConversationHeaderMenuItem(
-                            label = stringResource(R.string.cd_close),
-                            onClick = { dismiss?.invoke() ?: onDismiss() }
+                        add(
+                            ConversationHeaderMenuItem(
+                                label = stringResource(R.string.cd_close),
+                                onClick = { dismiss?.invoke() ?: onDismiss() }
+                            )
                         )
-                    )
+                    }
                 }
                 Surface(
                     modifier = Modifier.align(Alignment.TopCenter),
@@ -1954,7 +1947,13 @@ fun PrivateChatContent(
                     ConversationHeader(
                         title = titleText,
                         onBackClick = { dismiss?.invoke() ?: onDismiss() },
-                        menuItems = headerMenuItems
+                        menuItems = headerMenuItems,
+                        // Groups: "..." opens Chat Info directly, no menu.
+                        onMoreClick = if (isGroup) {
+                            { viewModel.showGroupChatInfo(peerID) }
+                        } else {
+                            null
+                        }
                     )
                 }
                 if (menuMessage != null) {
