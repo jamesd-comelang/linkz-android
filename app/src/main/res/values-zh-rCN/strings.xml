@@ -17,7 +17,8 @@
   <string name="location_notes_input_placeholder">为此地点添加一条笔记</string>
     <string name="skip">跳过</string>
     <string name="bluetooth_recommended">建议开启蓝牙</string>
-    <string name="mesh_service_notification_content">Mesh 运行中 — %1$d 个节点</string>
+    <string name="mesh_service_notification_content">等待新消息 · 附近 %1$d 人</string>
+    <string name="mesh_service_notification_content_plain">等待新消息</string>
 
   <string name="verify_title">验证</string>
   <string name="verify_my_qr_title">扫描以验证我</string>
@@ -112,8 +113,8 @@
   <plurals name="notification_and_more">
     <item quantity="other">还有 %1$d 条</item>
   </plurals>
-  <string name="mesh_service_channel_name">Mesh 后台服务</string>
-  <string name="mesh_service_channel_desc">使蓝牙 Mesh 网络在后台持续运行</string>
+  <string name="mesh_service_channel_name">后台连接</string>
+  <string name="mesh_service_channel_desc">保持 LinkZ 连接，以便在后台接收消息</string>
   <string name="cd_add_favorite">添加到收藏</string>
   <string name="cd_remove_favorite">从收藏中移除</string>
   <string name="cd_add_bookmark">添加书签</string>
