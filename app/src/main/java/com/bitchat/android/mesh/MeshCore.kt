@@ -756,7 +756,10 @@ class MeshCore(
             if (encryptionService.hasEstablishedSession(recipientPeerID)) {
                 try {
                     val privateMessage = PrivateMessagePacket(messageID = finalMessageID, content = content)
-                    val tlvData = privateMessage.encode() ?: return@launch
+                    val tlvData = privateMessage.encode() ?: run {
+                        Log.e("MeshCore", "PM content too large to encode (${content.length} chars); not sent")
+                        return@launch
+                    }
                     val messagePayload = NoisePayload(
                         type = NoisePayloadType.PRIVATE_MESSAGE,
                         data = tlvData

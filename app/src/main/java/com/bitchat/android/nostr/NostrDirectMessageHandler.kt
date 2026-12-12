@@ -100,12 +100,21 @@ class NostrDirectMessageHandler(
                 if (!content.startsWith("bitchat1:")) return@launch
 
                 val base64Content = content.removePrefix("bitchat1:")
-                val packetData = base64URLDecode(base64Content) ?: return@launch
-                val packet = BitchatPacket.fromBinaryData(packetData) ?: return@launch
+                val packetData = base64URLDecode(base64Content) ?: run {
+                    Log.w(TAG, "Gift-wrap DM dropped: base64 decode failed (${content.length} chars)")
+                    return@launch
+                }
+                val packet = BitchatPacket.fromBinaryData(packetData) ?: run {
+                    Log.w(TAG, "Gift-wrap DM dropped: packet parse failed (${packetData.size} bytes)")
+                    return@launch
+                }
 
                 if (packet.type != com.bitchat.android.protocol.MessageType.NOISE_ENCRYPTED.value) return@launch
 
-                val noisePayload = NoisePayload.decode(packet.payload) ?: return@launch
+                val noisePayload = NoisePayload.decode(packet.payload) ?: run {
+                    Log.w(TAG, "Gift-wrap DM dropped: noise payload decode failed (${packet.payload.size} bytes)")
+                    return@launch
+                }
                 val messageTimestamp = Date(rumorTimestamp * 1000L)
                 val convKey = "nostr_${senderPubkey.take(16)}"
                 repo.putNostrKeyMapping(convKey, senderPubkey)
@@ -331,7 +340,10 @@ class NostrDirectMessageHandler(
     ) {
         when (payload.type) {
             NoisePayloadType.PRIVATE_MESSAGE -> {
-                val pm = PrivateMessagePacket.decode(payload.data) ?: return
+                val pm = PrivateMessagePacket.decode(payload.data) ?: run {
+                    Log.w(TAG, "Gift-wrap DM dropped: private message decode failed (${payload.data.size} bytes)")
+                    return
+                }
                 val existingMessages = state.getPrivateChatsValue()[conversationID] ?: emptyList()
                 if (existingMessages.any { it.id == pm.messageID }) return
 
