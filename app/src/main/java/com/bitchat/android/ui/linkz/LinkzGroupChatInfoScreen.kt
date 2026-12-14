@@ -66,10 +66,12 @@ import com.bitchat.android.ui.ChatViewModel
 import com.bitchat.android.ui.theme.LinkzColors
 
 /**
- * Display name for a roster entry, same precedence as the S2 member
- * list: the owner's own nickname for the owner, the favorite (remark)
- * name, the live/cached peer nickname, then the first 8 hex chars of
- * the Noise key. The favorite and peer names arrive already filtered
+ * Display name for a roster entry: the owner's own nickname for the
+ * owner viewing themself, then the favorite (remark) name, the
+ * live/cached peer nickname, the nickname carried in the roster
+ * (synced by the owner, so members who are not your contacts still
+ * show a name — WeChat behavior), then the first 8 hex chars of the
+ * Noise key. The favorite and peer names arrive already filtered
  * (blank and "Unknown" dropped) by the caller.
  */
 internal fun groupMemberDisplayName(
@@ -82,7 +84,9 @@ internal fun groupMemberDisplayName(
     if (member.role == GroupRole.OWNER && isOwner) {
         return ownNickname.takeIf { it.isNotBlank() } ?: member.noiseKeyHex.take(8)
     }
-    return favoriteName ?: peerNickname ?: member.noiseKeyHex.take(8)
+    val rosterNickname = member.nickname?.trim()
+        ?.takeIf { it.isNotEmpty() && !it.equals("Unknown", ignoreCase = true) }
+    return favoriteName ?: peerNickname ?: rosterNickname ?: member.noiseKeyHex.take(8)
 }
 
 /**

@@ -516,6 +516,29 @@ class GroupChatTest {
     }
 
     @Test
+    fun `roster hash ignores member nicknames and decode normalizes a missing nickname`() {
+        val record = sampleRecord()
+        val named = record.copy(
+            members = record.members.map { it.copy(nickname = "Synced Name") }
+        )
+        // Nicknames are display-only: filling them in must not change
+        // the hash, so a pre-nickname snapshot still verifies and the
+        // owner can re-push names at the same revision.
+        assertEquals(
+            GroupChat.computeRosterHash(record, 1, 1),
+            GroupChat.computeRosterHash(named, 1, 1)
+        )
+        // Records written before the nickname field decode with "".
+        val oldJson = GroupChat.encodeRecord(record).replace(",\"nickname\":\"\"", "")
+        val decoded = GroupChat.decodeRecord(oldJson)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.members.all { it.nickname == "" })
+        // And a named record round-trips its nicknames.
+        val roundTripped = GroupChat.decodeRecord(GroupChat.encodeRecord(named))
+        assertEquals("Synced Name", roundTripped!!.members.first().nickname)
+    }
+
+    @Test
     fun `roster delta json round-trips`() {
         val delta = GroupRosterDelta(
             added = listOf(sampleMember(3, "e")),

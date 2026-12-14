@@ -300,6 +300,96 @@ class GroupKeyManager private constructor(
         }
     }
 
+    /**
+     * The nickname the roster should carry for [member]: the owner's own
+     * nickname for the owner entry, the contact nickname for everyone
+     * else. A blank or "Unknown" resolution never blanks out a name the
+     * roster already knows. Capped so a peer's oversized nickname cannot
+     * bloat every bundle.
+     */
+    private fun resolvedRosterNickname(member: GroupMember, record: GroupRecord): String {
+        val resolved = if (member.noiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true)) {
+            runCatching { dataManager.loadNickname() }.getOrNull()
+        } else {
+            contactNickname(member.noiseKeyHex)
+        }
+        return resolved?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("Unknown", ignoreCase = true) }
+            ?.take(64)
+            ?: member.nickname
+    }
+
+    /**
+     * Re-resolve every member's roster nickname from current owner
+     * knowledge. Applied at creation and on every membership change, so
+     * the bundle + snapshot pushed to members always carry current names —
+     * a member who is not your contact still shows a name, not a hex ID,
+     * and a rename propagates at the next add/remove.
+     */
+    private fun refreshNicknames(record: GroupRecord): GroupRecord =
+        record.copy(
+            members = record.members.map { member ->
+                member.copy(nickname = resolvedRosterNickname(member, record))
+            }
+        )
+
+    /**
+     * Owner-only nickname sync for an existing group: if re-resolving
+     * names changes the roster, re-push the bundle + snapshot at the
+     * SAME key version and roster revision (nicknames are excluded
+     * from the roster hash, so receivers accept it as the same state
+     * with names filled in). This is how a group created before roster
+     * nicknames existed — or a member renamed since — gets names to
+     * everyone without a membership change. No-op when nothing
+     * changed, so callers may invoke it freely. Returns true when a
+     * push went out.
+     */
+    fun syncRosterNicknames(groupId: String): Boolean {
+        val record = getRecord(groupId) ?: return false
+        if (!isOwner(record) || record.lifecycleStatus != GroupLifecycle.ACTIVE) return false
+        val refreshed = refreshNicknames(record)
+        if (refreshed == record) return false
+        val ownNoise = ownNoiseKeyHex() ?: return false
+        val currentVersion = retainedKeyVersions(groupId).maxOrNull() ?: return false
+        val keyBytes = keyBytes(groupId, currentVersion) ?: return false
+        val rosterHash = GroupChat.computeRosterHash(refreshed, 1, currentVersion) ?: return false
+        val bundle = GroupKeyBundle(
+            groupId = refreshed.groupId,
+            keyVersion = currentVersion,
+            keyHex = keyBytes.hexEncodedString().lowercase(),
+            rosterRevision = refreshed.rosterRevision,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            previousKeyVersion = (currentVersion - 1).coerceAtLeast(0),
+            protocolVersion = GROUP_PROTOCOL_VERSION
+        ).withSignature { data -> encryptionService.signData(data) } ?: return false
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = refreshed.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = refreshed.rosterRevision,
+            controlSequence = refreshed.controlSequence,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = currentVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = GroupChat.encodeRecord(refreshed)
+        ).withSignature { data -> encryptionService.signData(data) } ?: return false
+        saveRecord(refreshed)
+        pushBundleToMembers(refreshed, bundle, snapshot)
+        Log.d(TAG, "syncRosterNicknames: ${groupId.take(16)}… names re-pushed at rev ${refreshed.rosterRevision}")
+        return true
+    }
+
+    /** Nickname sync for every group this device owns (e.g. after the owner renames themself). */
+    fun syncAllRosterNicknames() {
+        for (groupId in _groupRecords.value.keys) {
+            runCatching { syncRosterNicknames(groupId) }
+        }
+    }
+
     // MARK: - Create group (instant-add, plan v14)
 
     /**
@@ -368,16 +458,18 @@ class GroupKeyManager private constructor(
             )
         }
 
-        val record = GroupRecord(
-            groupId = GroupChat.generateGroupId(),
-            groupName = groupName,
-            lifecycleStatus = GroupLifecycle.ACTIVE,
-            ownerNoiseKeyHex = ownNoise,
-            members = members,
-            latestAnnouncement = null,
-            rosterRevision = 1L,
-            controlSequence = 0L,
-            createdAt = now
+        val record = refreshNicknames(
+            GroupRecord(
+                groupId = GroupChat.generateGroupId(),
+                groupName = groupName,
+                lifecycleStatus = GroupLifecycle.ACTIVE,
+                ownerNoiseKeyHex = ownNoise,
+                members = members,
+                latestAnnouncement = null,
+                rosterRevision = 1L,
+                controlSequence = 0L,
+                createdAt = now
+            )
         )
 
         val keyBytes = ByteArray(GROUP_KEY_BYTES)
@@ -710,6 +802,16 @@ class GroupKeyManager private constructor(
         delta: GroupRosterDelta,
         removalNoticeTarget: GroupMember?
     ): GroupRecord? {
+        // Roster nicknames refresh on every membership change, so the
+        // snapshot pushed below always carries current names and a
+        // rename propagates at the next add/remove. The delta's added
+        // entries get the same refreshed names for when S4 applies it.
+        val refreshedRecord = refreshNicknames(newRecord)
+        val refreshedDelta = delta.copy(
+            added = delta.added.map { added ->
+                refreshedRecord.memberForNoiseKey(added.noiseKeyHex) ?: added
+            }
+        )
         val ownNoise = ownNoiseKeyHex() ?: return null
         val currentVersion = retainedKeyVersions(oldRecord.groupId).maxOrNull() ?: run {
             Log.w(TAG, "publishMembershipChange: no key for ${oldRecord.groupId.take(16)}…")
@@ -721,15 +823,15 @@ class GroupKeyManager private constructor(
             Log.w(TAG, "publishMembershipChange: previous roster hash failed")
             return null
         }
-        val resultingHash = GroupChat.computeRosterHash(newRecord, 1, newVersion) ?: run {
+        val resultingHash = GroupChat.computeRosterHash(refreshedRecord, 1, newVersion) ?: run {
             Log.w(TAG, "publishMembershipChange: resulting roster hash failed")
             return null
         }
         val bundle = GroupKeyBundle(
-            groupId = newRecord.groupId,
+            groupId = refreshedRecord.groupId,
             keyVersion = newVersion,
             keyHex = newKeyBytes.hexEncodedString().lowercase(),
-            rosterRevision = newRecord.rosterRevision,
+            rosterRevision = refreshedRecord.rosterRevision,
             rosterHash = resultingHash,
             ownerEpoch = 1,
             ownerIdentity = ownNoise,
@@ -741,49 +843,49 @@ class GroupKeyManager private constructor(
         }
         val snapshot = GroupControlEvent(
             action = GroupControlEvent.ACTION_SNAPSHOT,
-            groupId = newRecord.groupId,
+            groupId = refreshedRecord.groupId,
             ownerEpoch = 1,
             ownerIdentity = ownNoise,
-            rosterRevision = newRecord.rosterRevision,
-            controlSequence = newRecord.controlSequence,
+            rosterRevision = refreshedRecord.rosterRevision,
+            controlSequence = refreshedRecord.controlSequence,
             previousRosterHash = previousHash,
             resultingRosterHash = resultingHash,
             currentKeyVersion = newVersion,
             protocolVersion = GROUP_PROTOCOL_VERSION,
-            deltaJson = GroupChat.encodeRecord(newRecord)
+            deltaJson = GroupChat.encodeRecord(refreshedRecord)
         ).withSignature { data -> encryptionService.signData(data) } ?: run {
             Log.w(TAG, "publishMembershipChange: snapshot signing failed")
             return null
         }
         val deltaEvent = GroupControlEvent(
             action = if (removalNoticeTarget != null) GroupControlEvent.ACTION_REMOVE else GroupControlEvent.ACTION_ROSTER_DELTA,
-            groupId = newRecord.groupId,
+            groupId = refreshedRecord.groupId,
             ownerEpoch = 1,
             ownerIdentity = ownNoise,
-            rosterRevision = newRecord.rosterRevision,
-            controlSequence = newRecord.controlSequence,
+            rosterRevision = refreshedRecord.rosterRevision,
+            controlSequence = refreshedRecord.controlSequence,
             previousRosterHash = previousHash,
             resultingRosterHash = resultingHash,
             currentKeyVersion = newVersion,
             protocolVersion = GROUP_PROTOCOL_VERSION,
-            deltaJson = GroupChat.encodeRosterDelta(delta)
+            deltaJson = GroupChat.encodeRosterDelta(refreshedDelta)
         ).withSignature { data -> encryptionService.signData(data) } ?: run {
             Log.w(TAG, "publishMembershipChange: delta signing failed")
             return null
         }
 
-        storeKeyVersion(newRecord.groupId, newVersion, newKeyBytes, newRecord.rosterRevision)
-        saveRecord(newRecord)
-        pushBundleToMembers(newRecord, bundle, snapshot)
-        if (removalNoticeTarget != null) sendRemovalNotice(newRecord, removalNoticeTarget)
+        storeKeyVersion(refreshedRecord.groupId, newVersion, newKeyBytes, refreshedRecord.rosterRevision)
+        saveRecord(refreshedRecord)
+        pushBundleToMembers(refreshedRecord, bundle, snapshot)
+        if (removalNoticeTarget != null) sendRemovalNotice(refreshedRecord, removalNoticeTarget)
         val poster = controlEventPoster
         if (poster == null) {
             Log.w(TAG, "publishMembershipChange: no control-event poster; delta not broadcast (S4 applies it)")
         } else if (!poster(deltaEvent)) {
             Log.w(TAG, "publishMembershipChange: control-event post failed")
         }
-        Log.d(TAG, "publishMembershipChange: ${newRecord.groupId.take(16)}… rev ${newRecord.rosterRevision} v$newVersion")
-        return newRecord
+        Log.d(TAG, "publishMembershipChange: ${refreshedRecord.groupId.take(16)}… rev ${refreshedRecord.rosterRevision} v$newVersion")
+        return refreshedRecord
     }
 
     /**

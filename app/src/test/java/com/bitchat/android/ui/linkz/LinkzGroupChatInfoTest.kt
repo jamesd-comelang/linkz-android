@@ -18,13 +18,15 @@ class LinkzGroupChatInfoTest {
     private fun member(
         noiseKeyHex: String,
         role: GroupRole = GroupRole.MEMBER,
-        status: GroupMemberStatus = GroupMemberStatus.ACTIVE
+        status: GroupMemberStatus = GroupMemberStatus.ACTIVE,
+        nickname: String = ""
     ) = GroupMember(
         noiseKeyHex = noiseKeyHex,
         nostrPubkeyHex = "aa".repeat(32),
         ed25519SigningKeyHex = "bb".repeat(32),
         role = role,
-        status = status
+        status = status,
+        nickname = nickname
     )
 
     @Test
@@ -64,6 +66,26 @@ class LinkzGroupChatInfoTest {
         assertEquals(
             "22222222",
             groupMemberDisplayName(other, false, "James Ding", null, null)
+        )
+    }
+
+    @Test
+    fun memberNameFallsBackToRosterNicknameBeforeKeyPrefix() {
+        // A member who is not your contact: no favorite, no peer
+        // nickname, but the owner synced their name in the roster.
+        val other = member("22".repeat(32), nickname = "Synced Name")
+        assertEquals(
+            "Synced Name",
+            groupMemberDisplayName(other, false, "Me", null, null)
+        )
+        // Local knowledge still wins over the synced name.
+        assertEquals(
+            "Remark",
+            groupMemberDisplayName(other, false, "Me", "Remark", null)
+        )
+        assertEquals(
+            "Peer",
+            groupMemberDisplayName(other, false, "Me", null, "Peer")
         )
     }
 

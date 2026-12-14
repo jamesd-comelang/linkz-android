@@ -119,6 +119,17 @@ enum class ConversationKind { DIRECT, GROUP }
  * the Nostr pubkey, and the Ed25519 signing public key. The binding is the
  * friend-flow attestation; see plan §1.1. `seq` is the immutable join order
  * assigned by the owner at add (creator = 1); it is also the succession order.
+ *
+ * [nickname] is the member's display name as the owner knows it, carried in
+ * the roster so every member can show names for people who are not their
+ * own contacts (WeChat shows group members' nicknames the same way). The
+ * owner refreshes it on every membership change, so a rename propagates at
+ * the next add/remove. It is display-only: deliberately NOT part of the
+ * roster hash, so a snapshot written before this field existed still
+ * verifies, and a wrong name can never break key or roster validation.
+ * Empty means unknown. Records written before the field existed decode
+ * with a null nickname (Gson absent-field behavior); the decode functions
+ * normalize it to empty.
  */
 data class GroupMember(
     val noiseKeyHex: String,
@@ -127,7 +138,8 @@ data class GroupMember(
     val role: GroupRole = GroupRole.MEMBER,
     val status: GroupMemberStatus = GroupMemberStatus.ACTIVE,
     val joinedAt: Long = System.currentTimeMillis(),
-    val seq: Int = 0
+    val seq: Int = 0,
+    val nickname: String = ""
 )
 
 /** The latest owner announcement, persisted so the pinned notice survives a restart. Null when none. */
@@ -550,7 +562,9 @@ object GroupChat {
      * lifecycle status, and removal cutoffs — everything the owner
      * signature must cover except the revision/sequence fields themselves
      * (to avoid circular hashing). Members are hashed in `seq` order;
-     * cutoffs in Noise-key order.
+     * cutoffs in Noise-key order. Member nicknames are deliberately NOT
+     * hashed: they are display-only, and excluding them keeps snapshots
+     * written before the field existed verifiable (see [GroupMember]).
      */
     fun computeRosterHash(
         record: GroupRecord,
@@ -618,15 +632,27 @@ object GroupChat {
     fun encodeRecord(record: GroupRecord): String = gson.toJson(record)
 
     /**
-     * Decode a record. A record written by S1 (before `removalCutoffs`
-     * existed) decodes with a null map — Gson leaves absent fields null
-     * instead of applying the Kotlin default — so normalize it to empty
-     * here, never let a null map reach a caller.
+     * Normalize Gson absent-field nulls in a decoded record: `removalCutoffs`
+     * (absent in S1 records) and member `nickname` (absent in records
+     * written before roster nicknames) decode as null instead of applying
+     * the Kotlin default. Never let those nulls reach a caller.
+     */
+    private fun GroupRecord.normalized(): GroupRecord = copy(
+        removalCutoffs = removalCutoffs ?: emptyMap(),
+        members = members.map { member ->
+            if (member.nickname == null) member.copy(nickname = "") else member
+        }
+    )
+
+    /**
+     * Decode a record. A record written before `removalCutoffs` or member
+     * `nickname` existed decodes with nulls in those fields — see
+     * [normalized].
      */
     fun decodeRecord(json: String): GroupRecord? {
         return try {
             gson.fromJson(json, GroupRecord::class.java)
-                ?.let { it.copy(removalCutoffs = it.removalCutoffs ?: emptyMap()) }
+                ?.normalized()
                 ?.takeIf { isValidGroupId(it.groupId) }
         } catch (_: Exception) {
             null
@@ -677,7 +703,7 @@ object GroupChat {
             ).type
             val parsed: Map<String, GroupRecord> = gson.fromJson(json, type) ?: return emptyMap()
             parsed.filterKeys { isValidGroupId(it) }
-                .mapValues { (_, record) -> record.copy(removalCutoffs = record.removalCutoffs ?: emptyMap()) }
+                .mapValues { (_, record) -> record.normalized() }
         } catch (_: Exception) {
             emptyMap()
         }
@@ -685,12 +711,17 @@ object GroupChat {
 
     fun encodeRosterDelta(delta: GroupRosterDelta): String = gson.toJson(delta)
 
-    /** Decode a roster delta. Malformed JSON yields null; absent lists normalize to empty. */
+    /** Decode a roster delta. Malformed JSON yields null; absent lists normalize to empty, absent nicknames to "". */
     fun decodeRosterDelta(json: String?): GroupRosterDelta? {
         if (json.isNullOrBlank()) return null
         return try {
             gson.fromJson(json, GroupRosterDelta::class.java)?.let {
-                it.copy(added = it.added ?: emptyList(), removed = it.removed ?: emptyList())
+                it.copy(
+                    added = (it.added ?: emptyList()).map { member ->
+                        if (member.nickname == null) member.copy(nickname = "") else member
+                    },
+                    removed = it.removed ?: emptyList()
+                )
             }
         } catch (_: Exception) {
             null

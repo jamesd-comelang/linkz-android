@@ -958,6 +958,9 @@ class ChatViewModel(
             com.bitchat.android.services.ProfileSyncManager.getInstance(getApplication())
                 .announceOwnProfileChange()
         } catch (_: Exception) { }
+        // Group members who are not contacts learn the owner's name
+        // from the roster, so re-push roster nicknames for owned groups.
+        try { groupKeyManager.syncAllRosterNicknames() } catch (_: Exception) { }
     }
     
     /**
@@ -1071,7 +1074,12 @@ class ChatViewModel(
     val groupInfoGroupId: StateFlow<String?> = _groupInfoGroupId.asStateFlow()
 
     fun showGroupChatInfo(groupId: String) {
-        _groupInfoGroupId.value = ContactDirectory.canonicalConversationId(groupId)
+        val canonical = ContactDirectory.canonicalConversationId(groupId)
+        // Owner opening Chat Info is a natural sync point: if roster
+        // nicknames are stale or missing, push current names to all
+        // members (no-op when unchanged or not the owner).
+        try { groupKeyManager.syncRosterNicknames(canonical) } catch (_: Exception) { }
+        _groupInfoGroupId.value = canonical
     }
 
     fun hideGroupChatInfo() {
