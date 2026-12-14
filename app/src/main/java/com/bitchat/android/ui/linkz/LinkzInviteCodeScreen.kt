@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -74,7 +75,7 @@ fun LinkzInviteCodeScreen(viewModel: ChatViewModel, onBack: () -> Unit) {
     val status = remember(inviteTick) { viewModel.getInviteStatus() }
     val valid = status as? InviteCodeManager.InviteStatus.Valid
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
         LinkzTopBar(title = "My Friend Code", onBackClick = onBack)
         Column(
             modifier = Modifier
