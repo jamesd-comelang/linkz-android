@@ -27,7 +27,7 @@ This is the Android implementation of bitchat, fully protocol-compatible with th
 
 ## License
 
-This project is released into the public domain. See the [LICENSE](LICENSE.md) file for details.
+Copyright (c) 2026 James Ding. All rights reserved. Linkz is proprietary software; see the [LICENSE](LICENSE.md) file for details, including the MIT License notice retained for the upstream bitchat-android code.
 
 ## Features
 

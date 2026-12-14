@@ -153,4 +153,4 @@ Privacy isn't just a feature—it's the entire point. bitchat proves that modern
 
 ---
 
-*This policy is released into the public domain under The Unlicense, just like bitchat itself.*
+*This policy is released into the public domain under The Unlicense.*
