@@ -120,19 +120,28 @@ object NostrBackgroundRuntime {
      * no longer held are closed, new ones opened. Also retries the durable
      * group outbox now that the transport is (re)established.
      */
+    /**
+     * Subscription ID for a group's broadcast feed. NIP-01 caps subscription
+     * IDs at 64 chars; "group-" + the full 70-char groupId is 76, and relays
+     * refuse the REQ (replying CLOSED), so no group message ever arrives.
+     * 40 hex chars of the groupId (160 bits) keeps IDs unique in practice.
+     */
+    internal fun groupSubscriptionId(groupId: String): String =
+        "grp-" + groupId.removePrefix("group_").take(40)
+
     fun refreshGroupSubscriptions() {
         if (!initialized) return
         val current = GroupKeyManager.getInstance(application)
             .groupRecordsFlow.value.keys
         val removed = activeGroupIds - current
-        removed.forEach { subscriptions.unsubscribe("group-$it") }
+        removed.forEach { subscriptions.unsubscribe(groupSubscriptionId(it)) }
         activeGroupIds.removeAll(removed)
         val added = current - activeGroupIds
         added.forEach { groupId ->
             subscriptions.subscribeGroupMessages(
                 groupId = groupId,
                 sinceMs = System.currentTimeMillis() - 172_800_000L,
-                id = "group-$groupId",
+                id = groupSubscriptionId(groupId),
                 handler = { event -> eventProcessor.onGroupMessage(event) }
             )
             activeGroupIds += groupId

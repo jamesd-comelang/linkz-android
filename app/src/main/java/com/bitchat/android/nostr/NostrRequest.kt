@@ -115,6 +115,14 @@ sealed class NostrResponse {
     data class Notice(
         val message: String
     ) : NostrResponse()
+
+    /**
+     * CLOSED response - relay refused or ended a subscription
+     */
+    data class Closed(
+        val subscriptionId: String,
+        val message: String?
+    ) : NostrResponse()
     
     /**
      * Unknown response type
@@ -172,6 +180,18 @@ sealed class NostrResponse {
                         }
                     }
                     
+                    "CLOSED" -> {
+                        if (jsonArray.size() >= 2) {
+                            val subscriptionId = jsonArray[1].asString
+                            val message = if (jsonArray.size() >= 3) {
+                                jsonArray[2].asString
+                            } else null
+                            Closed(subscriptionId, message)
+                        } else {
+                            Unknown(jsonArray.toString())
+                        }
+                    }
+
                     else -> Unknown(jsonArray.toString())
                 }
             } catch (e: Exception) {

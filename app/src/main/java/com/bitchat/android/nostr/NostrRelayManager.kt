@@ -1062,7 +1062,17 @@ class NostrRelayManager private constructor() {
                 }
 
                 is NostrResponse.Notice -> {
-                    // No action needed
+                    Log.w(TAG, "Relay notice from $relayUrl: ${response.message}")
+                }
+
+                is NostrResponse.Closed -> {
+                    // A refused subscription (e.g. an over-long ID) lands here;
+                    // log it so a dead feed is never silent again.
+                    Log.w(
+                        TAG,
+                        "Subscription ${response.subscriptionId} closed by relay " +
+                            "$relayUrl: ${response.message ?: "no reason"}"
+                    )
                 }
 
                 is NostrResponse.Unknown -> {
