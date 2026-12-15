@@ -690,13 +690,28 @@ class ChatViewModel(
     private fun refreshPeerProfiles() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val mutualFingerprints =
+                val mutualRelationships =
                     FavoritesPersistenceService.shared.getMutualFavorites()
-                        .mapNotNull { relationship ->
-                            ContactIdentityResolver.peerIdForNoiseKey(
-                                relationship.peerNoisePublicKey
-                            )
-                        }
+                val mutualFingerprints = mutualRelationships
+                    .mapNotNull { relationship ->
+                        ContactIdentityResolver.peerIdForNoiseKey(
+                            relationship.peerNoisePublicKey
+                        )
+                    }
+                // Group transcript rows identify the sender by verified
+                // Nostr pubkey hex (senderPhotoLookupKey), not by mesh
+                // peer ID, so mutual favorites' cached photos/nicknames
+                // are also keyed by that hex below. Group members are
+                // contacts-only, so this covers every group sender whose
+                // photo is cached.
+                val nostrHexByPeerId = mutualRelationships.mapNotNull { relationship ->
+                    val peerId = ContactIdentityResolver.peerIdForNoiseKey(
+                        relationship.peerNoisePublicKey
+                    )
+                    val nostrHex = relationship.peerNostrPublicKey
+                        ?.let { ContactIdentityResolver.nostrPubkeyHex(it) }
+                    if (nostrHex == null) null else peerId to nostrHex
+                }.toMap()
                 val peerIDs = (
                     dataManager.favoritePeers +
                         state.connectedPeers.value +
@@ -706,13 +721,15 @@ class ChatViewModel(
                 val photos = mutableMapOf<String, androidx.compose.ui.graphics.ImageBitmap>()
                 val nicknames = mutableMapOf<String, String>()
                 for (peerID in peerIDs) {
+                    val keys = profileCacheKeys(peerID) +
+                        listOfNotNull(nostrHexByPeerId[peerID])
                     dataManager.loadPeerProfile(peerID)?.nickname
                         ?.takeIf { it.isNotBlank() }
                         ?.let { nickname ->
-                            for (key in profileCacheKeys(peerID)) nicknames[key] = nickname
+                            for (key in keys) nicknames[key] = nickname
                         }
                     dataManager.loadPeerPhotoBitmap(peerID)?.asImageBitmap()?.let { bitmap ->
-                        for (key in profileCacheKeys(peerID)) photos[key] = bitmap
+                        for (key in keys) photos[key] = bitmap
                     }
                 }
                 _peerPhotos.value = photos
@@ -731,6 +748,26 @@ class ChatViewModel(
         try {
             com.bitchat.android.services.ProfileSyncManager.getInstance(getApplication())
                 .fetchOnChatOpen(peerID)
+        } catch (_: Exception) { }
+    }
+
+    /**
+     * Opportunistic profile fetch for every active member of a group, on
+     * group open / Chat Info open. Without this, a member whose photo was
+     * never fetched through a 1:1 DM open shows only the initial-letter
+     * avatar in the group transcript and member strip. Same cooldown and
+     * staleness guards as the DM fetch, so repeat opens are cheap.
+     */
+    fun maybeFetchGroupMemberProfiles(groupId: String) {
+        try {
+            val record = groupKeyManager.getRecord(groupId) ?: return
+            val ownNoise = groupKeyManager.ownNoiseKeyHex()
+            for (member in record.members) {
+                if (member.status != com.bitchat.android.model.GroupMemberStatus.ACTIVE) continue
+                if (member.noiseKeyHex.equals(ownNoise, ignoreCase = true)) continue
+                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+                    ?.let { maybeFetchPeerProfile(it) }
+            }
         } catch (_: Exception) { }
     }
 
@@ -1079,6 +1116,8 @@ class ChatViewModel(
         // nicknames are stale or missing, push current names to all
         // members (no-op when unchanged or not the owner).
         try { groupKeyManager.syncRosterNicknames(canonical) } catch (_: Exception) { }
+        // Member strip photos: fetch any member profile not yet cached.
+        maybeFetchGroupMemberProfiles(canonical)
         _groupInfoGroupId.value = canonical
     }
 
@@ -2085,7 +2124,13 @@ class ChatViewModel(
         val conversationID = ContactDirectory.canonicalConversationId(peerID)
         // Opportunistic profile fetch: when opening a chat with a peer we
         // have never cached, ask for their profile in the background.
-        maybeFetchPeerProfile(peerID)
+        // A group has no single peer to fetch — fetch its members instead,
+        // so their photos show beside their messages.
+        if (com.bitchat.android.model.GroupChat.isValidGroupId(conversationID)) {
+            maybeFetchGroupMemberProfiles(conversationID)
+        } else {
+            maybeFetchPeerProfile(peerID)
+        }
         state.setPrivateChatSheetPeer(conversationID)
     }
 

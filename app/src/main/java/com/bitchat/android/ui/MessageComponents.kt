@@ -248,9 +248,16 @@ fun MessagesList(
     /**
      * Cached profile photo of the other party in a 1:1 DM (background
      * profile sync), shown beside their messages. Null in channels and
-     * group chats, where one photo cannot stand for every sender.
+     * group chats, where one photo cannot stand for every sender —
+     * group rows resolve per sender through [senderPhotos] instead.
      */
     peerPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
+    /**
+     * Cached profile photos keyed by sender Nostr pubkey hex, for group
+     * chats where each row's sender differs. Empty in channels, so
+     * channel rows keep the initial-letter avatar.
+     */
+    senderPhotos: Map<String, androidx.compose.ui.graphics.ImageBitmap> = emptyMap(),
     /** Our own cached profile photo, shown beside our messages. */
     ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     /**
@@ -425,6 +432,7 @@ fun MessagesList(
                 bubbles = bubbles.isBubbles,
                 spamVerdict = spamFlags[message.id],
                 peerPhoto = peerPhoto,
+                senderPhotos = senderPhotos,
                 ownPhoto = ownPhoto,
                 topSpacing = MessageGrouping.topSpacingFor(
                     isGrouped = isGrouped,
@@ -474,6 +482,8 @@ fun MessageItem(
     dateSeparatorText: String? = null,
     /** Cached profile photo of the other party in a 1:1 DM; null in channels. */
     peerPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
+    /** Cached photos by sender Nostr pubkey hex (group chats); see MessagesList. */
+    senderPhotos: Map<String, androidx.compose.ui.graphics.ImageBitmap> = emptyMap(),
     /** Our own cached profile photo. */
     ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     modifier: Modifier = Modifier
@@ -549,7 +559,12 @@ fun MessageItem(
                         // Square like the home screen's LinkzAvatar, not circular.
                         shape = RoundedCornerShape(6.dp),
                         fontFamily = FontFamily.Default,
+                        // 1:1 DM photo when set; in a group, the photo of
+                        // the member who sent this row, keyed by their
+                        // verified Nostr pubkey. No cached photo (or a
+                        // legacy unstamped message) keeps the initial.
                         photo = peerPhoto
+                            ?: senderPhotoLookupKey(message)?.let { senderPhotos[it] }
                     )
                     Spacer(Modifier.width(8.dp))
                 } else if (isFailed) {

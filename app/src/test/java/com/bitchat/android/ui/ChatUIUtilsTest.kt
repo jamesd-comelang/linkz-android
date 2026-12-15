@@ -482,6 +482,38 @@ class ChatUIUtilsTest {
         assertEquals(PeerIdentity.nostr(pubkey), identity)
     }
 
+    @Test
+    fun `group sender photo key is the lowercase Nostr pubkey`() {
+        val pubkey = "ABCDEF0123456789".repeat(4)
+        val message = BitchatMessage(
+            sender = "bob",
+            content = "hello",
+            timestamp = Date(0),
+            isPrivate = true,
+            senderPeerID = "group_" + "a".repeat(64),
+            senderNostrPubkey = pubkey,
+        )
+
+        assertEquals(pubkey.lowercase(), senderPhotoLookupKey(message))
+    }
+
+    @Test
+    fun `legacy group message without sender stamp has no photo key`() {
+        val message = BitchatMessage(
+            sender = "bob",
+            content = "hello",
+            timestamp = Date(0),
+            isPrivate = true,
+            senderPeerID = "group_" + "a".repeat(64),
+        )
+
+        assertEquals(null, senderPhotoLookupKey(message))
+        assertEquals(
+            null,
+            senderPhotoLookupKey(message.copy(senderNostrPubkey = "  "))
+        )
+    }
+
     private fun rgbToHsv(r: Float, g: Float, b: Float, out: FloatArray) {
         val max = maxOf(r, g, b)
         val min = minOf(r, g, b)
