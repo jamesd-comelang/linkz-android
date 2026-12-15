@@ -478,7 +478,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
 }
 
 @Composable
-private fun LinkzSearchField(
+internal fun LinkzSearchField(
     query: String,
     onQueryChange: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -1163,6 +1163,29 @@ private fun LinkzContactsTab(
     val friendRequests by viewModel.friendRequests.collectAsStateWithLifecycle()
     // Cached profile photos of peers (background profile sync).
     val peerPhotos by viewModel.peerPhotos.collectAsStateWithLifecycle()
+    // Save to Contacts: saved groups land here, WeChat-style
+    // (Contacts -> Group Chats), so a group stays findable after it
+    // leaves the Chats list.
+    val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
+    val savedGroupIds by viewModel.savedGroupIds.collectAsStateWithLifecycle()
+    val groupRemarks by viewModel.groupRemarks.collectAsStateWithLifecycle()
+    val groupIcons by viewModel.groupIcons.collectAsStateWithLifecycle()
+    val ownNickname by viewModel.nickname.collectAsStateWithLifecycle()
+    val ownPhoto = remember(ownNickname) { viewModel.loadAvatarBitmap() }
+    val savedGroups = remember(
+        groupRecords, savedGroupIds, groupRemarks, query
+    ) {
+        groupRecords.values
+            .filter { it.groupId.lowercase() in savedGroupIds }
+            .map { record ->
+                record to (groupRemarks[record.groupId.lowercase()]
+                    ?.takeIf { it.isNotBlank() } ?: record.groupName)
+            }
+            .filter { (_, name) ->
+                query.isBlank() || name.contains(query, ignoreCase = true)
+            }
+            .sortedBy { (_, name) -> name.lowercase() }
+    }
     val pendingRequestCount = friendRequests.count {
         it.direction == FriendRequestDirection.INCOMING &&
             it.status == FriendRequestStatus.PENDING && !it.isExpired()
@@ -1356,6 +1379,28 @@ private fun LinkzContactsTab(
                     avatarColor = linkzAvatarColor("new-friends"),
                     onClick = onShowNewFriends
                 )
+            }
+            if (savedGroups.isNotEmpty()) {
+                item { LinkzSectionHeader(text = "Group Chats") }
+                items(savedGroups, key = { it.first.groupId.lowercase() }) { (record, name) ->
+                    LinkzChatRow(
+                        name = name,
+                        preview = "${record.activeMembers().size} members",
+                        timeLabel = "",
+                        unreadCount = 0,
+                        avatarColor = linkzAvatarColor(record.groupId),
+                        groupTiles = buildGroupIconTiles(
+                            record = record,
+                            ownNoiseKeyHex = viewModel.ownGroupNoiseKeyHex(),
+                            ownNickname = ownNickname,
+                            ownPhoto = ownPhoto,
+                            peerPhotos = peerPhotos,
+                            peerProfileNicknames = peerProfileNicknames
+                        ),
+                        groupIcon = groupIcons[record.groupId],
+                        onClick = { viewModel.showPrivateChatSheet(record.groupId) }
+                    )
+                }
             }
             if (favorites.isNotEmpty()) {
                 item { LinkzSectionHeader(text = "Favorites") }

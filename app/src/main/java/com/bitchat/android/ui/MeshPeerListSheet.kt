@@ -1725,6 +1725,11 @@ fun PrivateChatContent(
     // Chat Info → "Display Members' Nicknames": off hides sender names
     // in the group transcript (S8).
     val nicknamesHiddenGroups by viewModel.nicknamesHiddenGroupIds.collectAsStateWithLifecycle()
+    // Chat Info local stores: remark (header title), background
+    // preset, and per-member aliases for sender labels.
+    val groupRemarks by viewModel.groupRemarks.collectAsStateWithLifecycle()
+    val groupBackgrounds by viewModel.groupBackgrounds.collectAsStateWithLifecycle()
+    val groupAliases by viewModel.groupAliases.collectAsStateWithLifecycle()
 
     val contactResolution = remember(peerID, connectedPeers, favoritePeers) {
         ContactDirectory.resolve(peerID)
@@ -1762,9 +1767,16 @@ fun PrivateChatContent(
             ?: favoriteRelationship?.peerNickname?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
             ?: viewModel.resolvePeerDisplayNameForFingerprint(peerID)
     }
-    val titleText = remember(peerID, peerNicknames, favoriteRelationship, groupRecords) {
+    val groupRemark = if (isGroup) {
+        groupRemarks[peerID.lowercase()]?.takeIf { it.isNotBlank() }
+    } else {
+        null
+    }
+    val titleText = remember(peerID, peerNicknames, favoriteRelationship, groupRecords, groupRemark) {
         if (isGroup) {
-            groupRecords[peerID]?.groupName ?: peerID.take(12)
+            // Remark replaces the group name as the title, WeChat-style;
+            // the real name moves to the subtitle below.
+            groupRemark ?: groupRecords[peerID]?.groupName ?: peerID.take(12)
         } else if (isNostrPeer) {
             val gh = GeohashConversationRegistry.get(peerID) ?: "geohash"
             val fullPubkey = GeohashAliasRegistry.get(peerID) ?: ""
@@ -1788,13 +1800,55 @@ fun PrivateChatContent(
         if (fingerprint != null) favoritePeers.contains(fingerprint) else viewModel.isFavorite(peerID)
     }
 
+    // Per-group chat background preset (Chat Info → Background),
+    // local only. Null keeps the theme background.
+    val groupBackgroundColor = if (isGroup) {
+        com.bitchat.android.ui.linkz.linkzBackgroundPreset(
+            groupBackgrounds[peerID.lowercase()]
+        )?.color
+    } else {
+        null
+    }
+    // Sender label overrides by Nostr pubkey: contact remark wins
+    // over the member's group alias, WeChat precedence.
+    val senderNameOverrides = remember(peerID, isGroup, groupRecords, groupAliases) {
+        if (!isGroup) {
+            emptyMap()
+        } else {
+            val record = groupRecords[peerID]
+            val aliases = groupAliases[peerID.lowercase()].orEmpty()
+            val ownNoise = viewModel.ownGroupNoiseKeyHex()
+            record?.activeMembers().orEmpty()
+                .filter { member ->
+                    ownNoise == null ||
+                        !member.noiseKeyHex.equals(ownNoise, ignoreCase = true)
+                }
+                .mapNotNull { member ->
+                    val favoriteName = runCatching {
+                        FavoritesPersistenceService.shared
+                            .getFavoriteStatus(member.noiseKeyHex)
+                            ?.peerNickname
+                            ?.takeIf {
+                                it.isNotBlank() &&
+                                    !it.equals("Unknown", ignoreCase = true)
+                            }
+                    }.getOrNull()
+                    val alias = aliases[member.noiseKeyHex.lowercase()]
+                        ?.alias?.takeIf { it.isNotBlank() }
+                    val name = favoriteName ?: alias ?: return@mapNotNull null
+                    member.nostrPubkeyHex.lowercase() to name
+                }
+                .toMap()
+        }
+    }
+
     // Full-screen (home → DM): paint the background and sit below the
     // status bar, like ChatScreen does. Inside a sheet the sheet itself
     // provides the background and insets, so the box stays bare.
     val boxModifier = if (isFullScreen) {
         Modifier
             .fillMaxSize()
-            .background(colorScheme.background)
+            .background(groupBackgroundColor ?: colorScheme.background)
             .windowInsetsPadding(WindowInsets.statusBars)
             .then(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1805,6 +1859,10 @@ fun PrivateChatContent(
                     Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                 }
             )
+    } else if (groupBackgroundColor != null) {
+        Modifier
+            .fillMaxSize()
+            .background(groupBackgroundColor)
     } else {
         Modifier.fillMaxSize()
     }
@@ -1838,6 +1896,7 @@ fun PrivateChatContent(
                         // Same map: group rows look up the sender's photo
                         // by Nostr pubkey hex (see senderPhotoLookupKey).
                         senderPhotos = peerPhotos,
+                        senderNameOverrides = senderNameOverrides,
                         ownPhoto = viewModel.loadAvatarBitmap(),
                         forceScrollToBottom = forceScrollToBottom,
                         onScrolledUpChanged = { isUp -> isScrolledUp = isUp },
@@ -1949,6 +2008,11 @@ fun PrivateChatContent(
                 ) {
                     ConversationHeader(
                         title = titleText,
+                        subtitle = if (isGroup && groupRemark != null) {
+                            groupRecords[peerID]?.groupName
+                        } else {
+                            null
+                        },
                         onBackClick = { dismiss?.invoke() ?: onDismiss() },
                         menuItems = headerMenuItems,
                         // Groups: "..." opens Chat Info directly, no menu.

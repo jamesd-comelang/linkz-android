@@ -101,4 +101,41 @@ class LinkzGroupChatInfoTest {
         assertFalse(groupMemberIsRemovable(other, true, false))
         assertFalse(groupMemberIsRemovable(removed, true, true))
     }
+
+    @Test
+    fun aliasBeatsNicknameButNotContactRemark() {
+        // WeChat precedence: your remark for the person, then their
+        // group alias, then their nickname.
+        val other = member("22".repeat(32), nickname = "Roster Name")
+        assertEquals(
+            "Ace",
+            groupMemberDisplayName(other, false, "Me", null, "Peer", alias = "Ace")
+        )
+        assertEquals(
+            "Remark",
+            groupMemberDisplayName(other, false, "Me", "Remark", "Peer", alias = "Ace")
+        )
+        // Blank alias counts as unset.
+        assertEquals(
+            "Peer",
+            groupMemberDisplayName(other, false, "Me", null, "Peer", alias = "  ")
+        )
+    }
+
+    @Test
+    fun ownAliasBeatsOwnNickname() {
+        val me = member("44".repeat(32))
+        assertEquals(
+            "Captain",
+            groupMemberDisplayName(
+                me, false, "Me", null, null, alias = "Captain", isSelf = true
+            )
+        )
+        assertEquals(
+            "Me",
+            groupMemberDisplayName(
+                me, false, "Me", null, null, alias = null, isSelf = true
+            )
+        )
+    }
 }

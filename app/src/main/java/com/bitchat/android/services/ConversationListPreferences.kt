@@ -35,12 +35,11 @@ internal class ConversationListPreferences private constructor(
         private const val PINNED_KEY = "conversation_pinned_v1"
         private const val MUTED_KEY = "conversation_muted_v1"
         private const val DRAFTS_KEY = "conversation_drafts_v1"
-        // Group Chat Info rows with no behaviour behind them yet: "Save to
-        // Contacts" has no saved-groups list to land in, and "Display
+        // Group Chat Info local rows: "Save to Contacts" lands the group
+        // in the Contacts tab's Group Chats section, and "Display
         // Members' Nicknames" is read by the group transcript (off hides
         // sender names). Both persist here, in the same encrypted store as
-        // pin/mute, so a later slice can give Save to Contacts a home
-        // without migrating values. Mute and Pin are NOT duplicated here:
+        // pin/mute. Mute and Pin are NOT duplicated here:
         // they already live in this store and the Chats list, the unread
         // badge, and notification suppression all read them, groups included.
         private const val GROUP_SAVED_KEY = "conversation_group_saved_v1"

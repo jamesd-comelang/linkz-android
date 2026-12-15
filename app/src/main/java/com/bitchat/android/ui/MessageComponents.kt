@@ -258,6 +258,12 @@ fun MessagesList(
      * channel rows keep the initial-letter avatar.
      */
     senderPhotos: Map<String, androidx.compose.ui.graphics.ImageBitmap> = emptyMap(),
+    /**
+     * Sender display-name overrides by Nostr pubkey hex (group chats):
+     * contact remark, else per-group alias （群昵称）, WeChat precedence.
+     * Absent sender keeps the nickname stamped on the message.
+     */
+    senderNameOverrides: Map<String, String> = emptyMap(),
     /** Our own cached profile photo, shown beside our messages. */
     ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     /**
@@ -433,6 +439,8 @@ fun MessagesList(
                 spamVerdict = spamFlags[message.id],
                 peerPhoto = peerPhoto,
                 senderPhotos = senderPhotos,
+                senderNameOverride = senderPhotoLookupKey(message)
+                    ?.let { senderNameOverrides[it] },
                 ownPhoto = ownPhoto,
                 topSpacing = MessageGrouping.topSpacingFor(
                     isGrouped = isGrouped,
@@ -484,6 +492,8 @@ fun MessageItem(
     peerPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     /** Cached photos by sender Nostr pubkey hex (group chats); see MessagesList. */
     senderPhotos: Map<String, androidx.compose.ui.graphics.ImageBitmap> = emptyMap(),
+    /** Remark/alias display name for this row's sender, if any. */
+    senderNameOverride: String? = null,
     /** Our own cached profile photo. */
     ownPhoto: androidx.compose.ui.graphics.ImageBitmap? = null,
     modifier: Modifier = Modifier
@@ -492,6 +502,14 @@ fun MessageItem(
     val palette = LocalBitchatPalette.current
     val haptic = LocalHapticFeedback.current
     val isSelf = message.isFromSelf(currentUserNickname, meshService.myPeerID)
+    // Remark/alias wins over the nickname stamped at send time. Only
+    // incoming rows get an override (the caller excludes self), so
+    // isSelf above is unaffected.
+    val displayMessage = if (!isSelf && !senderNameOverride.isNullOrBlank()) {
+        message.copy(sender = senderNameOverride)
+    } else {
+        message
+    }
     val spamModifier = if (spamVerdict != null) {
         Modifier
             .background(colorScheme.error.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
@@ -554,7 +572,7 @@ fun MessageItem(
                 val isFailed = message.deliveryStatus is DeliveryStatus.Failed
                 if (!isSelf) {
                     PeerAvatar(
-                        name = message.sender,
+                        name = displayMessage.sender,
                         color = colorForPeer(peerIdentityForMessage(message), palette),
                         // Square like the home screen's LinkzAvatar, not circular.
                         shape = RoundedCornerShape(6.dp),
@@ -574,7 +592,7 @@ fun MessageItem(
                 }
                 // Create a custom layout that combines selectable text with clickable nickname areas
                 MessageTextWithClickableNicknames(
-                    message = message,
+                    message = displayMessage,
                     messages = messages,
                     currentUserNickname = currentUserNickname,
                     meshService = meshService,

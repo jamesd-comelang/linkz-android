@@ -352,6 +352,10 @@ fun ConversationHeader(
     title: String,
     onBackClick: () -> Unit,
     modifier: Modifier = Modifier,
+    // Small line under the title. Group chats with a local remark
+    // show the remark as the title and the real group name here,
+    // WeChat-style.
+    subtitle: String? = null,
     onTitleClick: (() -> Unit)? = null,
     menuItems: List<ConversationHeaderMenuItem> = emptyList(),
     // When set, tapping "..." runs this directly and shows no menu.
@@ -385,6 +389,7 @@ fun ConversationHeader(
             modifier = Modifier.weight(1f),
             contentAlignment = Alignment.Center
         ) {
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
@@ -408,6 +413,21 @@ fun ConversationHeader(
                         }
                     )
             )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 11.sp,
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp)
+                )
+            }
+          }
         }
 
         Box {

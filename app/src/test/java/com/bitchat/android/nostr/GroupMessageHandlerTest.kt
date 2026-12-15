@@ -12,7 +12,11 @@ import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.model.GROUP_PROTOCOL_VERSION
 import com.bitchat.android.model.GroupChat
 import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.GroupAliasPayload
+import com.bitchat.android.model.GroupControlPayloadCodec
 import com.bitchat.android.model.GroupIconCodec
+import com.bitchat.android.model.GroupNoticePayload
+import com.bitchat.android.model.GroupRenamePayload
 import com.bitchat.android.model.GroupIconPayload
 import com.bitchat.android.model.GroupLifecycle
 import com.bitchat.android.model.GroupMember
@@ -20,6 +24,7 @@ import com.bitchat.android.model.GroupMemberStatus
 import com.bitchat.android.model.GroupMessagePayload
 import com.bitchat.android.model.GroupRecord
 import com.bitchat.android.model.GroupRole
+import com.bitchat.android.services.ConversationListPreferences
 import com.bitchat.android.services.GroupKeyManager
 import java.util.Date
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -493,5 +498,204 @@ class GroupMessageHandlerTest {
         handler.onEvent(buildEvent(senderIdentity, record.groupId, sealIconEvent(record)))
 
         assertTrue(receivedIcons.isEmpty())
+    }
+
+    // MARK: - Chat Info control events (rename / notice / alias, 2026-12-15)
+
+    private fun sealControlEvent(
+        record: GroupRecord,
+        action: String,
+        deltaJson: String,
+        signerNoise: String = ownerNoise,
+        controlSequence: Long = 1L,
+        sign: Boolean = true
+    ): ByteArray {
+        val unsigned = GroupControlEvent(
+            action = action,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = record.rosterRevision,
+            controlSequence = controlSequence,
+            previousRosterHash = "c".repeat(64),
+            resultingRosterHash = "d".repeat(64),
+            currentKeyVersion = 1,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = deltaJson
+        )
+        val event = if (sign) {
+            unsigned.withSignature { data -> EncryptionService(application).signData(data) }!!
+        } else {
+            unsigned
+        }
+        return GroupChat.sealEnvelope(
+            GROUP_CONTROL_MARKER, keyBytes, GroupChat.freshNonce(),
+            record.groupId, signerNoise, 1,
+            GroupChat.encodeControlEvent(event).toByteArray(Charsets.UTF_8)
+        )!!
+    }
+
+    @Test
+    fun `owner rename event updates the record in sequence order`() {
+        val record = buildRemoteOwnerGroup()
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_RENAME,
+                    GroupControlPayloadCodec.encodeRename(GroupRenamePayload("Hike Crew")),
+                    controlSequence = 1L
+                )
+            )
+        )
+        assertEquals("Hike Crew", keyManager.getRecord(record.groupId)?.groupName)
+        assertEquals(1L, keyManager.getRecord(record.groupId)?.controlSequence)
+
+        // Replay of the same sequence is stale and dropped.
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_RENAME,
+                    GroupControlPayloadCodec.encodeRename(GroupRenamePayload("Other")),
+                    controlSequence = 1L
+                )
+            )
+        )
+        assertEquals("Hike Crew", keyManager.getRecord(record.groupId)?.groupName)
+    }
+
+    @Test
+    fun `rename from a non-owner member is dropped`() {
+        val record = buildRemoteOwnerGroup()
+        val memberIdentity = NostrIdentity.generate()
+        handler.onEvent(
+            buildEvent(
+                memberIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_RENAME,
+                    GroupControlPayloadCodec.encodeRename(GroupRenamePayload("Hijack")),
+                    controlSequence = 1L
+                )
+            )
+        )
+        assertEquals("Icon Group", keyManager.getRecord(record.groupId)?.groupName)
+    }
+
+    @Test
+    fun `unsigned notice event is dropped`() {
+        val record = buildRemoteOwnerGroup()
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ANNOUNCE,
+                    GroupControlPayloadCodec.encodeNotice(GroupNoticePayload("Meet at 9")),
+                    controlSequence = 1L,
+                    sign = false
+                )
+            )
+        )
+        assertEquals(null, keyManager.getRecord(record.groupId)?.latestAnnouncement)
+    }
+
+    @Test
+    fun `owner notice event sets and clears the announcement`() {
+        val record = buildRemoteOwnerGroup()
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ANNOUNCE,
+                    GroupControlPayloadCodec.encodeNotice(GroupNoticePayload("Meet at 9")),
+                    controlSequence = 1L
+                )
+            )
+        )
+        assertEquals(
+            "Meet at 9",
+            keyManager.getRecord(record.groupId)?.latestAnnouncement?.text
+        )
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ANNOUNCE,
+                    GroupControlPayloadCodec.encodeNotice(GroupNoticePayload("")),
+                    controlSequence = 2L
+                )
+            )
+        )
+        assertEquals(null, keyManager.getRecord(record.groupId)?.latestAnnouncement)
+    }
+
+    @Test
+    fun `member alias event is stored with version ordering`() {
+        // We are the owner here; the alias sender is the other member.
+        val record = buildGroup()
+        val prefs = ConversationListPreferences.getInstance(application)
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ALIAS,
+                    GroupControlPayloadCodec.encodeAlias(
+                        GroupAliasPayload("Ace", 100L)
+                    ),
+                    signerNoise = senderNoise,
+                    controlSequence = 0L,
+                    sign = false
+                )
+            )
+        )
+        assertEquals("Ace", prefs.groupAlias(record.groupId, senderNoise)?.alias)
+
+        // Older version replay does not roll the alias back.
+        handler.onEvent(
+            buildEvent(
+                senderIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ALIAS,
+                    GroupControlPayloadCodec.encodeAlias(
+                        GroupAliasPayload("Old", 99L)
+                    ),
+                    signerNoise = senderNoise,
+                    controlSequence = 0L,
+                    sign = false
+                )
+            )
+        )
+        assertEquals("Ace", prefs.groupAlias(record.groupId, senderNoise)?.alias)
+    }
+
+    @Test
+    fun `alias from a non-member is dropped`() {
+        val record = buildGroup()
+        val prefs = ConversationListPreferences.getInstance(application)
+        val strangerIdentity = NostrIdentity.generate()
+        handler.onEvent(
+            buildEvent(
+                strangerIdentity, record.groupId,
+                sealControlEvent(
+                    record,
+                    GroupControlEvent.ACTION_ALIAS,
+                    GroupControlPayloadCodec.encodeAlias(
+                        GroupAliasPayload("Ghost", 100L)
+                    ),
+                    signerNoise = senderNoise,
+                    controlSequence = 0L,
+                    sign = false
+                )
+            )
+        )
+        assertEquals(null, prefs.groupAlias(record.groupId, senderNoise))
     }
 }

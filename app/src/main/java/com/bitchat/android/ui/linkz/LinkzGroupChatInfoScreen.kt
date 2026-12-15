@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +30,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -66,27 +68,39 @@ import com.bitchat.android.ui.ChatViewModel
 import com.bitchat.android.ui.theme.LinkzColors
 
 /**
- * Display name for a roster entry: the owner's own nickname for the
- * owner viewing themself, then the favorite (remark) name, the
- * live/cached peer nickname, the nickname carried in the roster
- * (synced by the owner, so members who are not your contacts still
- * show a name — WeChat behavior), then the first 8 hex chars of the
+ * Display name for a roster entry, WeChat precedence: your contact
+ * remark for the person, then their per-group alias （群昵称）, then
+ * nickname (live/cached peer nickname, then the nickname carried in
+ * the roster — synced by the owner, so members who are not your
+ * contacts still show a name), then the first 8 hex chars of the
  * Noise key. The favorite and peer names arrive already filtered
- * (blank and "Unknown" dropped) by the caller.
+ * (blank and "Unknown" dropped) by the caller. Self shows own alias
+ * first, then own nickname.
  */
 internal fun groupMemberDisplayName(
     member: GroupMember,
     isOwner: Boolean,
     ownNickname: String,
     favoriteName: String?,
-    peerNickname: String?
+    peerNickname: String?,
+    alias: String? = null,
+    isSelf: Boolean = false
 ): String {
+    val cleanAlias = alias?.trim()?.takeIf { it.isNotEmpty() }
+    if (isSelf) {
+        return cleanAlias
+            ?: ownNickname.takeIf { it.isNotBlank() }
+            ?: member.noiseKeyHex.take(8)
+    }
     if (member.role == GroupRole.OWNER && isOwner) {
-        return ownNickname.takeIf { it.isNotBlank() } ?: member.noiseKeyHex.take(8)
+        return cleanAlias
+            ?: ownNickname.takeIf { it.isNotBlank() }
+            ?: member.noiseKeyHex.take(8)
     }
     val rosterNickname = member.nickname?.trim()
         ?.takeIf { it.isNotEmpty() && !it.equals("Unknown", ignoreCase = true) }
-    return favoriteName ?: peerNickname ?: rosterNickname ?: member.noiseKeyHex.take(8)
+    return favoriteName ?: cleanAlias ?: peerNickname ?: rosterNickname
+        ?: member.noiseKeyHex.take(8)
 }
 
 /**
@@ -139,6 +153,9 @@ fun LinkzGroupChatInfoScreen(
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val savedGroupIds by viewModel.savedGroupIds.collectAsStateWithLifecycle()
     val nicknamesHiddenGroups by viewModel.nicknamesHiddenGroupIds.collectAsStateWithLifecycle()
+    val groupRemarks by viewModel.groupRemarks.collectAsStateWithLifecycle()
+    val groupBackgrounds by viewModel.groupBackgrounds.collectAsStateWithLifecycle()
+    val groupAliases by viewModel.groupAliases.collectAsStateWithLifecycle()
 
     val record = groupRecords[groupId]
     val activeMembers = record?.activeMembers().orEmpty()
@@ -152,6 +169,10 @@ fun LinkzGroupChatInfoScreen(
     var confirmRemove by remember { mutableStateOf<GroupMember?>(null) }
     var showAddPicker by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var editField by remember { mutableStateOf<GroupInfoEditField?>(null) }
+    var showBackgroundPicker by remember { mutableStateOf(false) }
+    var showNotice by remember { mutableStateOf(false) }
 
     // Same name precedence as the S2 member list, resolved once per
     // member for the strip and the remove confirm.
@@ -165,12 +186,17 @@ fun LinkzGroupChatInfoScreen(
                     it.isNotBlank() && !it.equals("Unknown", ignoreCase = true)
                 }
         }.getOrNull()
+        val ownNoise = viewModel.ownGroupNoiseKeyHex()
         return groupMemberDisplayName(
             member = member,
             isOwner = isOwner,
             ownNickname = ownNickname,
             favoriteName = favoriteName,
-            peerNickname = peerId?.let { peerNicknames[it] }
+            peerNickname = peerId?.let { peerNicknames[it] },
+            alias = groupAliases[groupId.lowercase()]
+                ?.get(member.noiseKeyHex.lowercase())?.alias,
+            isSelf = ownNoise != null &&
+                member.noiseKeyHex.equals(ownNoise, ignoreCase = true)
         )
     }
 
@@ -230,6 +256,90 @@ fun LinkzGroupChatInfoScreen(
         )
     }
 
+    if (showSearch) {
+        LinkzGroupSearchScreen(
+            groupId = groupId,
+            viewModel = viewModel,
+            onBack = { showSearch = false },
+            onOpenChat = {
+                showSearch = false
+                onBack()
+            }
+        )
+        return
+    }
+    editField?.let { field ->
+        val ownNoise = viewModel.ownGroupNoiseKeyHex()
+        val initial = when (field) {
+            GroupInfoEditField.RENAME -> record?.groupName ?: ""
+            GroupInfoEditField.NOTICE -> record?.latestAnnouncement?.text ?: ""
+            GroupInfoEditField.REMARK -> groupRemarks[groupId.lowercase()] ?: ""
+            GroupInfoEditField.ALIAS -> ownNoise?.let {
+                groupAliases[groupId.lowercase()]?.get(it.lowercase())?.alias
+            } ?: ""
+        }
+        GroupInfoEditDialog(
+            field = field,
+            initialValue = initial,
+            onDismiss = { editField = null },
+            onSave = { value ->
+                val ok = when (field) {
+                    GroupInfoEditField.RENAME -> viewModel.renameGroup(groupId, value)
+                    GroupInfoEditField.NOTICE -> viewModel.setGroupNotice(groupId, value)
+                    GroupInfoEditField.REMARK -> {
+                        viewModel.setGroupRemark(groupId, value)
+                        true
+                    }
+                    GroupInfoEditField.ALIAS -> viewModel.setOwnGroupAlias(groupId, value)
+                }
+                if (!ok) {
+                    Toast.makeText(
+                        context,
+                        "Couldn't sync — check connection and try again",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                editField = null
+            }
+        )
+    }
+    if (showNotice) {
+        AlertDialog(
+            onDismissRequest = { showNotice = false },
+            title = { Text("Group Notice") },
+            text = {
+                Text(
+                    text = record?.latestAnnouncement?.text
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "No group notice yet."
+                )
+            },
+            confirmButton = {
+                if (isOwner) {
+                    TextButton(
+                        onClick = {
+                            showNotice = false
+                            editField = GroupInfoEditField.NOTICE
+                        }
+                    ) { Text("Edit") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNotice = false }) { Text("Close") }
+            }
+        )
+    }
+    if (showBackgroundPicker) {
+        GroupBackgroundPickerDialog(
+            selectedPresetId = groupBackgrounds[groupId.lowercase()],
+            onDismiss = { showBackgroundPicker = false },
+            onSelect = { presetId ->
+                viewModel.setGroupBackground(groupId, presetId)
+                showBackgroundPicker = false
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -262,7 +372,7 @@ fun LinkzGroupChatInfoScreen(
                     modifier = Modifier.align(Alignment.Center)
                 )
                 IconButton(
-                    onClick = comingSoon,
+                    onClick = { showSearch = true },
                     modifier = Modifier.align(Alignment.CenterEnd).size(48.dp)
                 ) {
                     Icon(
@@ -362,7 +472,17 @@ fun LinkzGroupChatInfoScreen(
                     InfoRow(
                         title = "Group Name",
                         value = record.groupName,
-                        onClick = comingSoon
+                        onClick = {
+                            if (isOwner) {
+                                editField = GroupInfoEditField.RENAME
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Only the group owner can rename the group",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     )
                     InfoDivider()
                     InfoRow(
@@ -374,18 +494,25 @@ fun LinkzGroupChatInfoScreen(
                     InfoRow(
                         title = "Group Notice",
                         value = record.latestAnnouncement?.text,
-                        onClick = comingSoon
+                        onClick = { showNotice = true }
                     )
                     InfoDivider()
                     InfoRow(title = "Manage Group", onClick = comingSoon)
                     InfoDivider()
-                    InfoRow(title = "Remark", onClick = comingSoon)
+                    InfoRow(
+                        title = "Remark",
+                        value = groupRemarks[groupId.lowercase()],
+                        onClick = { editField = GroupInfoEditField.REMARK }
+                    )
                 }
             }
             item { Spacer(modifier = Modifier.height(8.dp)) }
             item {
                 InfoCard {
-                    InfoRow(title = "Search Chat History", onClick = comingSoon)
+                    InfoRow(
+                        title = "Search Chat History",
+                        onClick = { showSearch = true }
+                    )
                 }
             }
             item { Spacer(modifier = Modifier.height(8.dp)) }
@@ -415,8 +542,12 @@ fun LinkzGroupChatInfoScreen(
                 InfoCard {
                     InfoRow(
                         title = "My Alias in Group",
-                        value = ownNickname.takeIf { it.isNotBlank() } ?: "Not Set",
-                        onClick = comingSoon
+                        value = viewModel.ownGroupNoiseKeyHex()?.let { ownNoise ->
+                            groupAliases[groupId.lowercase()]
+                                ?.get(ownNoise.lowercase())?.alias
+                                ?.takeIf { it.isNotBlank() }
+                        } ?: "Not Set",
+                        onClick = { editField = GroupInfoEditField.ALIAS }
                     )
                     InfoDivider()
                     InfoToggleRow(
@@ -429,7 +560,13 @@ fun LinkzGroupChatInfoScreen(
             item { Spacer(modifier = Modifier.height(8.dp)) }
             item {
                 InfoCard {
-                    InfoRow(title = "Background", onClick = comingSoon)
+                    InfoRow(
+                        title = "Background",
+                        value = linkzBackgroundPreset(
+                            groupBackgrounds[groupId.lowercase()]
+                        )?.label,
+                        onClick = { showBackgroundPicker = true }
+                    )
                     InfoDivider()
                     InfoRow(
                         title = "Clear Chat History",
@@ -689,4 +826,158 @@ private fun GroupAddMembersDialog(
             TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
+}
+
+/** Text fields edited from Chat Info rows. */
+private enum class GroupInfoEditField(
+    val title: String,
+    val hint: String,
+    val singleLine: Boolean,
+    val maxChars: Int
+) {
+    RENAME("Group Name", "Group name", true, 30),
+    NOTICE("Group Notice", "Notice for all members", false, 2_000),
+    REMARK("Remark", "Only visible to you", true, 64),
+    ALIAS("My Alias in Group", "Name shown to group members", true, 64)
+}
+
+/**
+ * One text-edit dialog for rename / notice / remark / alias.
+ * Remark and alias may be cleared by saving blank; rename may not.
+ */
+@Composable
+private fun GroupInfoEditDialog(
+    field: GroupInfoEditField,
+    initialValue: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var value by remember(field, initialValue) { mutableStateOf(initialValue) }
+    val canSave = field != GroupInfoEditField.RENAME || value.isNotBlank()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(field.title) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it.take(field.maxChars) },
+                    placeholder = { Text(field.hint) },
+                    singleLine = field.singleLine,
+                    minLines = if (field.singleLine) 1 else 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (field == GroupInfoEditField.REMARK) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "The remark is only visible to you. " +
+                            "It replaces the group name in your chat list.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (field == GroupInfoEditField.ALIAS) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Your alias is shown to all members " +
+                            "of this group only.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(value) },
+                enabled = canSave
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+/** Background preset picker: Default plus muted solid presets. */
+@Composable
+private fun GroupBackgroundPickerDialog(
+    selectedPresetId: String?,
+    onDismiss: () -> Unit,
+    onSelect: (String?) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Background") },
+        text = {
+            Column {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    BackgroundSwatch(
+                        label = "Default",
+                        color = MaterialTheme.colorScheme.background,
+                        selected = selectedPresetId == null,
+                        onClick = { onSelect(null) }
+                    )
+                    LINKZ_BACKGROUND_PRESETS.forEach { preset ->
+                        BackgroundSwatch(
+                            label = preset.label,
+                            color = preset.color,
+                            selected = selectedPresetId == preset.id,
+                            onClick = { onSelect(preset.id) }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Only visible to you, in this group only.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun BackgroundSwatch(
+    label: String,
+    color: Color,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.width(56.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(color)
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                )
+                .clickable(onClick = onClick)
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            textAlign = TextAlign.Center
+        )
+    }
 }
