@@ -52,6 +52,23 @@ value class PeerIdentity private constructor(internal val stableKey: String) {
  * Full Nostr keys take precedence over routing aliases such as `nostr_abcd…`; aliases remain a
  * compatibility fallback for messages saved by older app versions.
  */
+/**
+ * Key into ChatViewModel's peerPhotos map for this message's sender, or
+ * null when the message carries no verified sender identity.
+ *
+ * Group messages route by groupId in senderPeerID, so the sender is only
+ * identifiable through senderNostrPubkey (stamped by GroupMessageHandler
+ * from the signature-verified event pubkey). ChatViewModel keys cached
+ * photos by that same lowercase hex for mutual favorites. Legacy group
+ * messages received before the stamp existed return null and keep the
+ * initial-letter avatar.
+ */
+fun senderPhotoLookupKey(message: BitchatMessage): String? =
+    message.senderNostrPubkey
+        ?.trim()
+        ?.lowercase(Locale.ROOT)
+        ?.takeIf { it.isNotEmpty() }
+
 fun peerIdentityForMessage(message: BitchatMessage): PeerIdentity {
     message.senderNostrPubkey?.takeIf { it.isNotBlank() }?.let {
         return PeerIdentity.nostr(it)

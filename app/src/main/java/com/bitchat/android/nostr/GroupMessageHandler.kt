@@ -155,7 +155,20 @@ class GroupMessageHandler(
                 }
                 keyManager.saveHighestSequences(persisted)
 
-                deliverMessage(message.copy(senderPeerID = groupId))
+                // Stamp the verified sender identity alongside the group
+                // conversation routing: senderPeerID must stay the groupId,
+                // but the UI needs to know WHICH member sent this to show
+                // their profile photo beside the message. event.pubkey is
+                // signature-verified above and matched to the roster
+                // member; senderNostrPubkey is local metadata (not wire
+                // format) and ConversationRepository persists it, so the
+                // photo survives restart.
+                deliverMessage(
+                    message.copy(
+                        senderPeerID = groupId,
+                        senderNostrPubkey = event.pubkey.lowercase()
+                    )
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "onEvent error: ${e.message}")
             }

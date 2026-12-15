@@ -144,6 +144,12 @@ class GroupMessageHandlerTest {
         assertEquals("hi", delivered[0].content)
         assertEquals("Bob", delivered[0].sender)
         assertEquals(record.groupId, delivered[0].senderPeerID)
+        // Verified sender identity stamped for per-member photo lookup;
+        // routing stays on the groupId above.
+        assertEquals(
+            senderIdentity.publicKeyHex.lowercase(),
+            delivered[0].senderNostrPubkey
+        )
         assertTrue(delivered[0].isPrivate)
     }
 

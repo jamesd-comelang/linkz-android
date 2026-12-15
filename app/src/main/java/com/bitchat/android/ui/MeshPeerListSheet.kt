@@ -1835,6 +1835,9 @@ fun PrivateChatContent(
                         isGroup = isGroup,
                         showSenderNames = !isGroup || peerID.lowercase() !in nicknamesHiddenGroups,
                         peerPhoto = peerPhotos[conversationID] ?: peerPhotos[peerID],
+                        // Same map: group rows look up the sender's photo
+                        // by Nostr pubkey hex (see senderPhotoLookupKey).
+                        senderPhotos = peerPhotos,
                         ownPhoto = viewModel.loadAvatarBitmap(),
                         forceScrollToBottom = forceScrollToBottom,
                         onScrolledUpChanged = { isUp -> isScrolledUp = isUp },
