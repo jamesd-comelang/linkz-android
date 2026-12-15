@@ -300,6 +300,15 @@ data class GroupControlEvent(
         const val ACTION_ANNOUNCE: String = "announce"
         const val ACTION_TRANSFER: String = "transfer"
         const val ACTION_SUCCESSION: String = "succession"
+
+        /**
+         * Owner-rendered group icon (2026-12-15): [deltaJson] is a
+         * [GroupIconPayload] JSON. Unlike roster actions this one is
+         * applied by receivers today (S4 applies the rest); it does not
+         * change the roster, so rosterRevision/controlSequence carry the
+         * current values and previous/resulting hash are both current.
+         */
+        const val ACTION_ICON: String = "icon"
     }
 
     /** Canonical bytes the owner signature covers. Domain-separated, length-prefixed, fixed field order. */

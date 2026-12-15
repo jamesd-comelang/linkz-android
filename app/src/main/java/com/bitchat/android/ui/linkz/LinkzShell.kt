@@ -606,6 +606,8 @@ private fun LinkzChatsTab(
     // photo/nickname, or our own nickname changes; building them is
     // pure map lookups over data already in memory.
     val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
+    // Owner-rendered group icons; rows prefer these over local tiles.
+    val groupIcons by viewModel.groupIcons.collectAsStateWithLifecycle()
     val ownNickname by viewModel.nickname.collectAsStateWithLifecycle()
     // Our own photo is a disk read; reload it only when our nickname
     // changes (profile edits bump both), not on every roster/photo
@@ -1007,7 +1009,8 @@ private fun LinkzChatsTab(
                     summary = summary,
                     viewModel = viewModel,
                     photo = peerPhotos[summary.conversationID],
-                    groupTiles = groupIconTiles[summary.conversationID]
+                    groupTiles = groupIconTiles[summary.conversationID],
+                    groupIcon = groupIcons[summary.conversationID]
                 )
             }
             if (filtered.isEmpty() && joinedChannels.isEmpty()) {
@@ -1053,7 +1056,9 @@ private fun LinkzSwipeableChatRow(
     photo: androidx.compose.ui.graphics.ImageBitmap? = null,
     // Group chats only: member tiles for the composite group icon,
     // built by the Chats tab from the roster. Null for DMs.
-    groupTiles: List<GroupIconTile>? = null
+    groupTiles: List<GroupIconTile>? = null,
+    // Owner-rendered group icon when received; beats local tiles.
+    groupIcon: androidx.compose.ui.graphics.ImageBitmap? = null
 ) {
     val scope = rememberCoroutineScope()
     val dismissState = rememberSwipeToDismissBoxState(
@@ -1129,6 +1134,7 @@ private fun LinkzSwipeableChatRow(
             isMuted = summary.isMuted,
             photo = photo,
             groupTiles = groupTiles,
+            groupIcon = groupIcon,
             onClick = { viewModel.showPrivateChatSheet(summary.conversationID) }
         )
     }

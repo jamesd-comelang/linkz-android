@@ -5,7 +5,9 @@ import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.model.groupJoinSystemMessage
 import com.bitchat.android.model.inviteeJoinMessageText
 import com.bitchat.android.services.AppStateStore
+import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.services.ContactDirectory
+import com.bitchat.android.services.GroupIconManager
 import com.bitchat.android.services.GroupKeyManager
 import com.bitchat.android.ui.ChatState
 import com.bitchat.android.ui.DataManager
@@ -59,6 +61,8 @@ internal class NostrBackgroundEventProcessor(
         addChannelMessage = AppStateStore::addChannelMessage
     )
     private val groupKeyManager = GroupKeyManager.getInstance(application.applicationContext)
+    private val encryptionService = EncryptionService(application.applicationContext)
+    private val groupIconManager = GroupIconManager.getInstance(application.applicationContext)
     private val groupMessageHandler = GroupMessageHandler(
         keyManager = groupKeyManager,
         scope = scope,
@@ -68,6 +72,12 @@ internal class NostrBackgroundEventProcessor(
                 suppressUnread = false,
                 origin = PrivateMessageOrigin.NOSTR
             )
+        },
+        verifySignature = { signature, data, key ->
+            encryptionService.verifyEd25519Signature(signature, data, key)
+        },
+        onGroupIcon = { groupId, payload ->
+            groupIconManager.acceptIcon(groupId, payload)
         }
     )
     private val directMessageHandler = NostrDirectMessageHandler(

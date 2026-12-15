@@ -8,7 +8,12 @@ import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.GROUP_BROADCAST_KIND
 import com.bitchat.android.model.GROUP_CONTROL_MARKER
 import com.bitchat.android.model.GROUP_MESSAGE_MARKER
+import com.bitchat.android.crypto.EncryptionService
+import com.bitchat.android.model.GROUP_PROTOCOL_VERSION
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.GroupIconCodec
+import com.bitchat.android.model.GroupIconPayload
 import com.bitchat.android.model.GroupLifecycle
 import com.bitchat.android.model.GroupMember
 import com.bitchat.android.model.GroupMemberStatus
@@ -365,5 +370,128 @@ class GroupMessageHandlerTest {
         handler.onEvent(buildEvent(senderIdentity, record.groupId, newWire))
         assertEquals(1, delivered.size)
         assertEquals("after you joined", delivered[0].content)
+    }
+
+    // MARK: - Owner-rendered group icon (2026-12-15)
+
+    private val ownerNoise = "a".repeat(64)
+    private val receivedIcons = mutableListOf<Pair<String, GroupIconPayload>>()
+
+    /**
+     * A group owned by a remote owner (senderIdentity's Nostr key), with
+     * this device as a plain member. The owner entry's Ed25519 key is
+     * this device's signing key so the test can produce real owner
+     * signatures with EncryptionService.signData; identities are still
+     * synthetic.
+     */
+    private fun buildRemoteOwnerGroup(ownerStatus: GroupMemberStatus = GroupMemberStatus.ACTIVE): GroupRecord {
+        val ownNoise = keyManager.ownNoiseKeyHex()!!
+        val ownNostr = keyManager.ownNostrPubkeyHex()!!
+        val ownSigning = keyManager.ownSigningKeyHex()!!
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "Icon Group",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownerNoise,
+            members = listOf(
+                GroupMember(ownerNoise, senderIdentity.publicKeyHex, ownSigning, GroupRole.OWNER, ownerStatus, 1000L, 1),
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        keyManager.storeKeyVersion(record.groupId, 1, keyBytes, 1L)
+        keyManager.saveRecord(record)
+        receivedIcons.clear()
+        val encryption = EncryptionService(application)
+        handler = GroupMessageHandler(
+            keyManager = keyManager,
+            scope = testScope,
+            deliverMessage = { delivered += it },
+            verifySignature = { signature, data, key ->
+                encryption.verifyEd25519Signature(signature, data, key)
+            },
+            onGroupIcon = { groupId, payload -> receivedIcons += groupId to payload }
+        )
+        return record
+    }
+
+    private fun sealIconEvent(
+        record: GroupRecord,
+        signerNoise: String = ownerNoise,
+        version: Long = 100L,
+        sign: Boolean = true
+    ): ByteArray {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1, 2, 3)
+        val payload = GroupIconPayload(
+            iconVersion = version,
+            inputHash = "b".repeat(64),
+            jpegBase64 = java.util.Base64.getEncoder().encodeToString(jpeg)
+        )
+        val unsigned = GroupControlEvent(
+            action = GroupControlEvent.ACTION_ICON,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = record.rosterRevision,
+            controlSequence = record.controlSequence,
+            previousRosterHash = "c".repeat(64),
+            resultingRosterHash = "c".repeat(64),
+            currentKeyVersion = 1,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = GroupIconCodec.encode(payload)
+        )
+        val event = if (sign) {
+            unsigned.withSignature { data -> EncryptionService(application).signData(data) }!!
+        } else {
+            unsigned
+        }
+        return GroupChat.sealEnvelope(
+            GROUP_CONTROL_MARKER, keyBytes, GroupChat.freshNonce(),
+            record.groupId, signerNoise, 1,
+            GroupChat.encodeControlEvent(event).toByteArray(Charsets.UTF_8)
+        )!!
+    }
+
+    @Test
+    fun `owner icon event is accepted and handed to the icon store`() {
+        val record = buildRemoteOwnerGroup()
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, sealIconEvent(record)))
+
+        assertEquals(1, receivedIcons.size)
+        assertEquals(record.groupId, receivedIcons[0].first)
+        assertEquals(100L, receivedIcons[0].second.iconVersion)
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test
+    fun `icon event from a non-owner member is dropped`() {
+        val record = buildRemoteOwnerGroup()
+        // A different member identity posts a well-formed signed icon:
+        // the sender is not the roster owner, so it never applies.
+        val memberIdentity = NostrIdentity.generate()
+        handler.onEvent(buildEvent(memberIdentity, record.groupId, sealIconEvent(record)))
+
+        assertTrue(receivedIcons.isEmpty())
+    }
+
+    @Test
+    fun `unsigned icon event is dropped`() {
+        val record = buildRemoteOwnerGroup()
+        handler.onEvent(
+            buildEvent(senderIdentity, record.groupId, sealIconEvent(record, sign = false))
+        )
+
+        assertTrue(receivedIcons.isEmpty())
+    }
+
+    @Test
+    fun `icon event from a removed owner entry is dropped`() {
+        val record = buildRemoteOwnerGroup(ownerStatus = GroupMemberStatus.REMOVED)
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, sealIconEvent(record)))
+
+        assertTrue(receivedIcons.isEmpty())
     }
 }

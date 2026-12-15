@@ -358,6 +358,14 @@ class ChatViewModel(
     val groupRecords: StateFlow<Map<String, com.bitchat.android.model.GroupRecord>> =
         groupKeyManager.groupRecordsFlow
 
+    // Owner-rendered group icons by group id (2026-12-15). The Chats
+    // list shows this when present and falls back to the locally
+    // composited grid until the owner's icon arrives.
+    private val groupIconManager =
+        com.bitchat.android.services.GroupIconManager.getInstance(getApplication())
+    val groupIcons: StateFlow<Map<String, androidx.compose.ui.graphics.ImageBitmap>> =
+        groupIconManager.groupIcons
+
     private val baseConversations = combine(
         state.unreadPrivateMessages,
         state.privateChats,
@@ -670,10 +678,21 @@ class ChatViewModel(
         viewModelScope.launch {
             try {
                 com.bitchat.android.services.ProfileSyncManager.getInstance(getApplication())
-                    .profileUpdated.collect { refreshPeerProfiles() }
+                    .profileUpdated.collect {
+                        refreshPeerProfiles()
+                        // A member photo/nickname just landed: if we own
+                        // groups, their icons may need a re-render. The
+                        // manager debounces and hash-gates, so bursts
+                        // and no-op updates send nothing.
+                        groupIconManager.scheduleAllOwnedIconChecks()
+                    }
             } catch (_: Exception) { }
         }
         refreshPeerProfiles()
+        // Existing owned groups get their first owner icon (or a
+        // catch-up after an offline stretch) without waiting for a
+        // membership change. Hash-gated: unchanged groups send nothing.
+        groupIconManager.scheduleAllOwnedIconChecks()
     }
 
     /**
@@ -998,6 +1017,8 @@ class ChatViewModel(
         // Group members who are not contacts learn the owner's name
         // from the roster, so re-push roster nicknames for owned groups.
         try { groupKeyManager.syncAllRosterNicknames() } catch (_: Exception) { }
+        // Our tile's initial may have changed in owned groups' icons.
+        groupIconManager.scheduleAllOwnedIconChecks()
     }
     
     /**
@@ -1033,6 +1054,8 @@ class ChatViewModel(
     fun createGroup(name: String, inviteeNoiseKeyHexes: List<String>): com.bitchat.android.model.GroupRecord? {
         val record = groupKeyManager.createGroup(name, inviteeNoiseKeyHexes) ?: return null
         com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
+        // Owner-rendered icon: first broadcast for the new group.
+        groupIconManager.scheduleIconCheck(record.groupId)
         // WeChat-style join system message: "You invited Alice, Bob to
         // the group chat". The notice creates the group's Chats row — a
         // group with no messages is otherwise invisible. Posted through
@@ -1092,6 +1115,7 @@ class ChatViewModel(
     fun addGroupMember(groupId: String, contactNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? {
         val record = groupKeyManager.addMember(groupId, contactNoiseKeyHex) ?: return null
         com.bitchat.android.nostr.NostrBackgroundRuntime.refreshGroupSubscriptions()
+        groupIconManager.scheduleIconCheck(record.groupId)
         return record
     }
 
@@ -1100,8 +1124,11 @@ class ChatViewModel(
      * validation fails. The removed member's client deletes the group
      * locally on receipt of the owner-signed removal notice.
      */
-    fun removeGroupMember(groupId: String, targetNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? =
-        groupKeyManager.removeMember(groupId, targetNoiseKeyHex)
+    fun removeGroupMember(groupId: String, targetNoiseKeyHex: String): com.bitchat.android.model.GroupRecord? {
+        val record = groupKeyManager.removeMember(groupId, targetNoiseKeyHex) ?: return null
+        groupIconManager.scheduleIconCheck(record.groupId)
+        return record
+    }
 
     // MARK: - Group Chat Info (S8, plan v16 §S8)
 
@@ -1119,6 +1146,9 @@ class ChatViewModel(
         // nicknames are stale or missing, push current names to all
         // members (no-op when unchanged or not the owner).
         try { groupKeyManager.syncRosterNicknames(canonical) } catch (_: Exception) { }
+        // Owner opening Chat Info also re-checks the group icon
+        // (no-op for non-owners and unchanged inputs).
+        groupIconManager.scheduleIconCheck(canonical)
         // Member strip photos: fetch any member profile not yet cached.
         maybeFetchGroupMemberProfiles(canonical)
         _groupInfoGroupId.value = canonical
@@ -1860,6 +1890,8 @@ class ChatViewModel(
                 com.bitchat.android.services.ProfileSyncManager.getInstance(getApplication())
                     .announceOwnProfileChange()
             } catch (_: Exception) { }
+            // Our tile photo changed in owned groups' icons.
+            groupIconManager.scheduleAllOwnedIconChecks()
         }
         return saved
     }
@@ -2131,6 +2163,7 @@ class ChatViewModel(
         // so their photos show beside their messages.
         if (com.bitchat.android.model.GroupChat.isValidGroupId(conversationID)) {
             maybeFetchGroupMemberProfiles(conversationID)
+            groupIconManager.scheduleIconCheck(conversationID)
         } else {
             maybeFetchPeerProfile(peerID)
         }

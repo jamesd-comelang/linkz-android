@@ -605,6 +605,74 @@ class DataManager(private val context: Context) {
         prefs.edit().putString("group_own_sequences", encodeLongMap(sequences)).apply()
     }
 
+    // MARK: - Owner-rendered group icon (2026-12-15)
+    //
+    // One stored icon per group: the JPEG in a file (like peer photos),
+    // version + input hash in prefs. On the owner the stored record is
+    // the last icon sent (version counter + input hash drive the
+    // re-send check); on a member it is the newest icon received from
+    // the owner. Same record both sides — the owner displays its own
+    // rendering from the same store members display theirs from.
+
+    data class GroupIconRecord(
+        val version: Long,
+        val inputHash: String
+    )
+
+    private fun groupIconKey(groupId: String) = "group_icon_$groupId"
+
+    private fun groupIconFileName(groupId: String) =
+        "group_icon_${groupId.removePrefix(com.bitchat.android.model.GROUP_ID_PREFIX)}.jpg"
+
+    fun loadGroupIconRecord(groupId: String): GroupIconRecord? {
+        val json = prefs.getString(groupIconKey(groupId), null) ?: return null
+        return try {
+            gson.fromJson(json, GroupIconRecord::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Group IDs with a stored owner icon, for loading the icon flow at startup. */
+    fun listGroupIconGroupIds(): Set<String> {
+        return prefs.all.keys
+            .filter { it.startsWith("group_icon_group_") }
+            .mapTo(mutableSetOf()) { it.removePrefix("group_icon_") }
+    }
+
+    /** Store [jpegBytes] as the group's icon. Returns false when the file write fails. */
+    fun saveGroupIcon(groupId: String, version: Long, inputHash: String, jpegBytes: ByteArray): Boolean {
+        return try {
+            context.openFileOutput(groupIconFileName(groupId), Context.MODE_PRIVATE).use { out ->
+                out.write(jpegBytes)
+            }
+            val record = GroupIconRecord(version, inputHash)
+            prefs.edit().putString(groupIconKey(groupId), gson.toJson(record)).apply()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Decoded stored group icon, or null when none was ever stored. */
+    fun loadGroupIconBitmap(groupId: String): android.graphics.Bitmap? {
+        return try {
+            context.openFileInput(groupIconFileName(groupId)).use { input ->
+                android.graphics.BitmapFactory.decodeStream(input)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deleteGroupIcon(groupId: String) {
+        prefs.edit().remove(groupIconKey(groupId)).apply()
+        try {
+            context.deleteFile(groupIconFileName(groupId))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun encodeLongMap(map: Map<String, Long>): String = gson.toJson(map)
 
     private fun decodeLongMap(json: String?): Map<String, Long> {
@@ -632,7 +700,7 @@ class DataManager(private val context: Context) {
         // photos are files, so delete them explicitly.
         try {
             context.fileList()
-                .filter { it.startsWith("peer_photo_") }
+                .filter { it.startsWith("peer_photo_") || it.startsWith("group_icon_") }
                 .forEach { context.deleteFile(it) }
         } catch (_: Exception) {
         }

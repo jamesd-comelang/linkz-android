@@ -1154,6 +1154,7 @@ class GroupKeyManager private constructor(
         }
         val remaining = dataManager.loadGroupOutbox().filter { it.groupId != groupId }
         dataManager.saveGroupOutbox(remaining)
+        dataManager.deleteGroupIcon(groupId)
         Log.d(TAG, "deleteGroupLocally: ${groupId.take(16)}… removed from this device")
     }
 

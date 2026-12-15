@@ -330,7 +330,11 @@ fun LinkzChatRow(
     photo: androidx.compose.ui.graphics.ImageBitmap? = null,
     // Group chats only: member tiles for the WeChat-style composite
     // group icon. Null (DMs, channels) keeps the single avatar.
-    groupTiles: List<GroupIconTile>? = null
+    groupTiles: List<GroupIconTile>? = null,
+    // Owner-rendered group icon, when one has been received. Takes
+    // precedence over the locally composited [groupTiles] so every
+    // member sees the identical icon; tiles remain the fallback.
+    groupIcon: androidx.compose.ui.graphics.ImageBitmap? = null
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -345,7 +349,20 @@ fun LinkzChatRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box {
-                    if (!groupTiles.isNullOrEmpty()) {
+                    if (groupIcon != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                        ) {
+                            androidx.compose.foundation.Image(
+                                bitmap = groupIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(48.dp),
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                            )
+                        }
+                    } else if (!groupTiles.isNullOrEmpty()) {
                         LinkzGroupIcon(tiles = groupTiles)
                     } else {
                         LinkzAvatar(name = name, color = avatarColor, photo = photo)

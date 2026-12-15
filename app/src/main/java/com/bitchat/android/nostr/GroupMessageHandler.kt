@@ -7,9 +7,13 @@ import com.bitchat.android.model.GROUP_BROADCAST_KIND
 import com.bitchat.android.model.GROUP_CONTROL_MARKER
 import com.bitchat.android.model.GROUP_MESSAGE_MARKER
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.GroupIconCodec
+import com.bitchat.android.model.GroupIconPayload
 import com.bitchat.android.model.GroupMemberStatus
 import com.bitchat.android.model.GroupMessagePayload
 import com.bitchat.android.model.GroupReplayTracker
+import com.bitchat.android.model.WireEnvelope
 import com.bitchat.android.services.GroupKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -20,12 +24,21 @@ import java.util.concurrent.ConcurrentHashMap
  * tagged `#d` = groupId, one encrypted event per message.
  *
  * Fail-closed at every step: wrong kind, missing/unknown group tag, bad
- * Nostr signature, malformed wire bytes, a control marker (S1 parses and
- * drops control events; S4 applies them), an unknown or retired key
+ * Nostr signature, malformed wire bytes, an unknown or retired key
  * version, a sender who is not on the roster at all, a failed AES-GCM
  * open, a malformed payload, or a replayed/stale sequence — all drop the
  * event with a log line and deliver nothing. A message under an
  * unknown/retired key version is never decrypted with the wrong key.
+ *
+ * Control-marker events: only the owner-rendered group icon
+ * ([GroupControlEvent.ACTION_ICON], 2026-12-15) is applied today; roster
+ * control events are still parsed and dropped (S4 applies them). An icon
+ * is accepted only when the signature-verified event pubkey is the
+ * roster owner's, the owner entry is ACTIVE, the envelope decrypts
+ * under a retained key with the owner as AAD sender, and the control
+ * event's Ed25519 signature verifies against the owner entry's signing
+ * key — a non-owner member, a removed member, or a forged event cannot
+ * set the icon. Version monotonicity is enforced by the icon store.
  *
  * A removed/left member's message is accepted only under the sequence
  * cutoff the owner recorded at removal (plan §1.4, decided 2026-12-09):
@@ -53,7 +66,18 @@ import java.util.concurrent.ConcurrentHashMap
 class GroupMessageHandler(
     private val keyManager: GroupKeyManager,
     private val scope: CoroutineScope,
-    private val deliverMessage: suspend (BitchatMessage) -> Unit
+    private val deliverMessage: suspend (BitchatMessage) -> Unit,
+    /**
+     * Ed25519 verifier `(signature, data, publicKeyBytes) -> Boolean`
+     * for control events; production passes
+     * `EncryptionService.verifyEd25519Signature`. Default rejects
+     * everything, so an unwired handler can never accept an icon.
+     */
+    private val verifySignature: (ByteArray, ByteArray, ByteArray) -> Boolean =
+        { _, _, _ -> false },
+    /** Authenticated owner icon, for the icon store. Default drops it. */
+    private val onGroupIcon: (groupId: String, payload: GroupIconPayload) -> Unit =
+        { _, _ -> }
 ) {
     companion object {
         private const val TAG = "GroupMessage"
@@ -80,7 +104,7 @@ class GroupMessageHandler(
                 } ?: return@launch
                 val envelope = GroupChat.parseWireEnvelope(wireBytes) ?: return@launch
                 if (envelope.marker == GROUP_CONTROL_MARKER) {
-                    Log.d(TAG, "control event for ${groupId.take(16)}…: parsed and dropped (S4 applies control events)")
+                    handleControlEvent(groupId, event, envelope)
                     return@launch
                 }
                 if (envelope.marker != GROUP_MESSAGE_MARKER) return@launch
@@ -173,5 +197,72 @@ class GroupMessageHandler(
                 Log.e(TAG, "onEvent error: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Control-marker path. Only [GroupControlEvent.ACTION_ICON] is
+     * applied; every other action is logged and dropped (S4 applies
+     * roster control events). Authentication is fail-closed and
+     * owner-only: the event's Nostr signature was verified by the
+     * caller, the pubkey must be the ACTIVE roster owner's, the
+     * envelope must decrypt under a retained key with the owner as AAD
+     * sender, and the Ed25519 signature must verify against the owner
+     * entry's signing key. Our own echo is skipped — the owner stored
+     * its rendering at send time.
+     */
+    private fun handleControlEvent(groupId: String, event: NostrEvent, envelope: WireEnvelope) {
+        val record = keyManager.getRecord(groupId) ?: return
+        val owner = record.ownerEntry() ?: run {
+            Log.d(TAG, "dropping control event: no owner entry for ${groupId.take(16)}…")
+            return
+        }
+        if (owner.status != GroupMemberStatus.ACTIVE ||
+            !owner.nostrPubkeyHex.equals(event.pubkey, ignoreCase = true)
+        ) {
+            Log.d(TAG, "dropping control event from non-owner ${event.pubkey.take(8)}…")
+            return
+        }
+        if (owner.noiseKeyHex.equals(keyManager.ownNoiseKeyHex(), ignoreCase = true)) {
+            return
+        }
+        val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull() ?: return
+        if (!GroupChat.isKeyVersionRetained(envelope.keyVersion, currentVersion)) {
+            Log.d(TAG, "dropping control event under retired/unknown key v${envelope.keyVersion}")
+            return
+        }
+        val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: return
+        val plaintext = GroupChat.openEnvelope(envelope, key, groupId, owner.noiseKeyHex)
+            ?: run {
+                Log.d(TAG, "dropping control event: decrypt failed")
+                return
+            }
+        val control = GroupChat.decodeControlEvent(String(plaintext, Charsets.UTF_8))
+            ?: run {
+                Log.d(TAG, "dropping control event: malformed payload")
+                return
+            }
+        if (control.action != GroupControlEvent.ACTION_ICON) {
+            Log.d(TAG, "control event for ${groupId.take(16)}…: ${control.action} parsed and dropped (S4 applies control events)")
+            return
+        }
+        if (control.groupId != groupId ||
+            !control.ownerIdentity.equals(record.ownerNoiseKeyHex, ignoreCase = true) ||
+            control.currentKeyVersion != envelope.keyVersion
+        ) {
+            Log.d(TAG, "dropping icon event: field mismatch for ${groupId.take(16)}…")
+            return
+        }
+        if (owner.ed25519SigningKeyHex.isBlank() ||
+            !control.verifySignature(owner.ed25519SigningKeyHex, verifySignature)
+        ) {
+            Log.w(TAG, "dropping icon event: owner signature invalid for ${groupId.take(16)}…")
+            return
+        }
+        val payload = GroupIconCodec.decode(control.deltaJson) ?: run {
+            Log.d(TAG, "dropping icon event: malformed icon payload")
+            return
+        }
+        Log.d(TAG, "icon event for ${groupId.take(16)}… v${payload.iconVersion} accepted")
+        onGroupIcon(groupId, payload)
     }
 }
