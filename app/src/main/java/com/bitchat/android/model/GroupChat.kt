@@ -309,6 +309,19 @@ data class GroupControlEvent(
          * current values and previous/resulting hash are both current.
          */
         const val ACTION_ICON: String = "icon"
+
+        /**
+         * Per-member group alias （群昵称， 2026-12-15): [deltaJson] is a
+         * [GroupAliasPayload] JSON. Unlike every other action this one
+         * is sent by the member themself, not the owner, and receivers
+         * authenticate it like a group message (Nostr signature +
+         * roster match + group-key envelope), because invitee roster
+         * entries carry no Ed25519 signing key yet. It does not change
+         * the roster, so rosterRevision/controlSequence carry the
+         * sender's current values and previous/resulting hash are both
+         * current.
+         */
+        const val ACTION_ALIAS: String = "alias"
     }
 
     /** Canonical bytes the owner signature covers. Domain-separated, length-prefixed, fixed field order. */

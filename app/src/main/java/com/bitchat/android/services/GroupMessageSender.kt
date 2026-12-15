@@ -97,7 +97,14 @@ class GroupMessageSender internal constructor(
      * the control payload, so a receiver who decrypts it can verify the
      * owner signature before trusting the delta.
      */
-    fun postControlEvent(event: GroupControlEvent): Boolean {
+    fun postControlEvent(
+        event: GroupControlEvent,
+        // Envelope AAD sender. Owner actions seal as the owner; the
+        // per-member alias action seals as the member themself, and
+        // receivers open it with the roster entry matched by the
+        // event's Nostr pubkey.
+        senderNoiseKeyHex: String = event.ownerIdentity
+    ): Boolean {
         val wire = try {
             val eventJson = GroupChat.encodeControlEvent(event)
             GroupChat.sealEnvelope(
@@ -108,7 +115,7 @@ class GroupMessageSender internal constructor(
                 },
                 nonce = GroupChat.freshNonce(),
                 groupId = event.groupId,
-                senderNoiseKeyHex = event.ownerIdentity,
+                senderNoiseKeyHex = senderNoiseKeyHex,
                 keyVersion = event.currentKeyVersion,
                 plaintext = eventJson.toByteArray(Charsets.UTF_8)
             )

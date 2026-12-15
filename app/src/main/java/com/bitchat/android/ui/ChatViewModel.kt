@@ -374,9 +374,10 @@ class ChatViewModel(
         com.bitchat.android.services.AppStateStore.unreadPrivateMessageCounts,
         _peerProfileNicknames,
         _audioDurations,
-        groupKeyManager.groupRecordsFlow
+        groupKeyManager.groupRecordsFlow,
+        conversationListPreferences.groupRemarks
     ) { values ->
-        // The 8-flow typed combine overload does not resolve here (the
+        // The 9-flow typed combine overload does not resolve here (the
         // compiler picks the vararg overload), so unpack the values
         // explicitly. Order matches the flows above.
         @Suppress("UNCHECKED_CAST")
@@ -393,6 +394,8 @@ class ChatViewModel(
         val audioDurations = values[6] as Map<String, Int>
         @Suppress("UNCHECKED_CAST")
         val groupRecords = values[7] as Map<String, com.bitchat.android.model.GroupRecord>
+        @Suppress("UNCHECKED_CAST")
+        val groupRemarks = values[8] as Map<String, String>
         val seenStore = seenMessageStore
         val connectedPeerByIdentity = buildMap {
             liveIdentity.connectedPeerIDs.forEach { peerID ->
@@ -409,8 +412,12 @@ class ChatViewModel(
         // holds. Used twice below: buildConversationSummaries takes it as
         // the group display name, and resolveConversationDisplayName takes
         // the per-row entry so a known-record group's live name beats its
-        // persisted name.
-        val groupNames = groupRecords.mapValues { (_, record) -> record.groupName }
+        // persisted name. A local remark （备注） replaces the group name
+        // in the Chats list, WeChat-style; it never syncs.
+        val groupNames = groupRecords.mapValues { (groupId, record) ->
+            groupRemarks[groupId.lowercase()]?.takeIf { it.isNotBlank() }
+                ?: record.groupName
+        }
         buildConversationSummaries(
             unreadConversationIDs = unreadConversationIDs,
             privateChats = chats,
@@ -1151,6 +1158,8 @@ class ChatViewModel(
         groupIconManager.scheduleIconCheck(canonical)
         // Member strip photos: fetch any member profile not yet cached.
         maybeFetchGroupMemberProfiles(canonical)
+        // Re-post my group alias (daily gate) so late joiners learn it.
+        try { maybeRebroadcastOwnGroupAlias(canonical) } catch (_: Exception) { }
         _groupInfoGroupId.value = canonical
     }
 
@@ -1173,6 +1182,95 @@ class ChatViewModel(
 
     internal fun toggleGroupNicknamesHidden(groupId: String) {
         conversationListPreferences.toggleNicknamesHidden(groupId)
+    }
+
+    // Chat Info local stores (2026-12-15): remark, background, aliases.
+    val groupRemarks: StateFlow<Map<String, String>> =
+        conversationListPreferences.groupRemarks
+    val groupBackgrounds: StateFlow<Map<String, String>> =
+        conversationListPreferences.groupBackgrounds
+    val groupAliases: StateFlow<
+        Map<String, Map<String, com.bitchat.android.services.ConversationListPreferences.GroupAliasEntry>>
+        > = conversationListPreferences.groupAliases
+
+    /** Set or clear (blank) this device's remark for a group. Local only. */
+    internal fun setGroupRemark(groupId: String, remark: String) {
+        conversationListPreferences.setGroupRemark(groupId, remark)
+    }
+
+    /** Set or clear (null) this device's chat background preset for a group. */
+    internal fun setGroupBackground(groupId: String, presetId: String?) {
+        conversationListPreferences.setGroupBackground(groupId, presetId)
+    }
+
+    /**
+     * Owner renames the group; broadcasts the signed rename and posts
+     * the same system message members post on receipt. Returns false
+     * when not owner / invalid / post failed (local rename kept).
+     */
+    internal fun renameGroup(groupId: String, newName: String): Boolean {
+        val record = groupKeyManager.renameGroup(groupId, newName) ?: return false
+        postOwnGroupControlSystemMessage(
+            groupId = record.groupId,
+            controlSequence = record.controlSequence,
+            text = com.bitchat.android.model.groupRenameSystemText(
+                "You", record.groupName
+            ),
+            suppressUnread = true
+        )
+        return true
+    }
+
+    /** Owner sets/clears the group notice; same sync path as rename. */
+    internal fun setGroupNotice(groupId: String, text: String): Boolean {
+        val record = groupKeyManager.setGroupNotice(groupId, text) ?: return false
+        postOwnGroupControlSystemMessage(
+            groupId = record.groupId,
+            controlSequence = record.controlSequence,
+            text = com.bitchat.android.model.groupNoticeSystemText(
+                record.latestAnnouncement?.text ?: ""
+            ),
+            suppressUnread = true
+        )
+        return true
+    }
+
+    private fun postOwnGroupControlSystemMessage(
+        groupId: String,
+        controlSequence: Long,
+        text: String,
+        suppressUnread: Boolean
+    ) {
+        viewModelScope.launch {
+            withContext(Dispatchers.Main) {
+                privateChatManager.handleIncomingPrivateMessageDurably(
+                    message = com.bitchat.android.model.groupControlSystemMessage(
+                        groupId = groupId,
+                        controlSequence = controlSequence,
+                        text = text
+                    ),
+                    suppressUnread = suppressUnread,
+                    origin = PrivateMessageOrigin.NOSTR
+                )
+            }
+        }
+    }
+
+    /** Set or clear (blank) my per-group alias; broadcasts to the group. */
+    internal fun setOwnGroupAlias(groupId: String, alias: String): Boolean =
+        groupKeyManager.setOwnGroupAlias(groupId, alias)
+
+    // Last alias re-broadcast per group, in-memory: opening Chat Info
+    // re-posts my alias at most once a day so late joiners learn it.
+    private val aliasRebroadcastAt = mutableMapOf<String, Long>()
+
+    internal fun maybeRebroadcastOwnGroupAlias(groupId: String) {
+        val now = System.currentTimeMillis()
+        val last = aliasRebroadcastAt[groupId.lowercase()] ?: 0L
+        if (now - last < 24 * 60 * 60 * 1000L) return
+        if (groupKeyManager.rebroadcastOwnGroupAlias(groupId)) {
+            aliasRebroadcastAt[groupId.lowercase()] = now
+        }
     }
 
     /**

@@ -1,13 +1,22 @@
 package com.bitchat.android.services
 
+import android.app.Application
 import android.content.Context
 import android.util.Base64
 import android.util.Log
 import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.identity.SecureIdentityStateManager
+import com.bitchat.android.model.GroupAliasPayload
+import com.bitchat.android.model.GroupAnnouncement
 import com.bitchat.android.model.GroupChat
 import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.GroupControlPayloadCodec
+import com.bitchat.android.model.GroupNoticePayload
+import com.bitchat.android.model.GroupRenamePayload
+import com.bitchat.android.model.nextGroupAliasVersion
+import com.bitchat.android.model.shouldAcceptGroupAlias
+import com.bitchat.android.model.shouldApplyOwnerControl
 import com.bitchat.android.model.GroupKeyBundle
 import com.bitchat.android.model.GroupLifecycle
 import com.bitchat.android.model.GroupMember
@@ -388,6 +397,277 @@ class GroupKeyManager private constructor(
         for (groupId in _groupRecords.value.keys) {
             runCatching { syncRosterNicknames(groupId) }
         }
+    }
+
+    // MARK: - Chat Info control events (rename / notice / alias, 2026-12-15)
+
+    /**
+     * Owner renames the group (Chat Info → Group Name). WeChat lets any
+     * member rename a group of at most 100; Linkz roles are owner-only
+     * today, so rename is owner-only — a recorded divergence. The new
+     * name is saved locally and broadcast as a signed
+     * [GroupControlEvent.ACTION_RENAME] at the next control sequence;
+     * members apply it in sequence order (see [applyOwnerRename]).
+     * A renamed group no longer matches the default-name pattern, so
+     * the member-count auto-name stops. Returns the new record, or
+     * null when not owner / invalid / signing or post failed. On post
+     * failure the local rename is kept — the next membership snapshot
+     * carries it to everyone — but null tells the UI it did not sync.
+     */
+    fun renameGroup(groupId: String, newName: String): GroupRecord? {
+        val record = getRecord(groupId) ?: return null
+        if (!isOwner(record) || record.lifecycleStatus != GroupLifecycle.ACTIVE) return null
+        val name = GroupRenamePayload(newName).validNameOrNull() ?: return null
+        if (name == record.groupName) return record
+        val updated = record.copy(
+            groupName = name,
+            controlSequence = record.controlSequence + 1
+        )
+        return publishOwnerControl(
+            oldRecord = record,
+            newRecord = updated,
+            action = GroupControlEvent.ACTION_RENAME,
+            deltaJson = GroupControlPayloadCodec.encodeRename(GroupRenamePayload(name))
+        )
+    }
+
+    /**
+     * Owner sets or clears the group notice (Chat Info → Group
+     * Notice). Owner-only, matching WeChat (owner/admins; Linkz has
+     * no admins yet). Blank text clears. Broadcast as a signed
+     * [GroupControlEvent.ACTION_ANNOUNCE]; members store it as the
+     * record's latest announcement and post a system message.
+     */
+    fun setGroupNotice(groupId: String, text: String): GroupRecord? {
+        val record = getRecord(groupId) ?: return null
+        if (!isOwner(record) || record.lifecycleStatus != GroupLifecycle.ACTIVE) return null
+        val notice = GroupNoticePayload(text).validTextOrNull() ?: return null
+        val nextSequence = record.controlSequence + 1
+        val updated = record.copy(
+            latestAnnouncement = notice.takeIf { it.isNotEmpty() }?.let {
+                GroupAnnouncement(
+                    text = it,
+                    rosterRevision = record.rosterRevision,
+                    controlSequence = nextSequence,
+                    timestamp = System.currentTimeMillis()
+                )
+            },
+            controlSequence = nextSequence
+        )
+        return publishOwnerControl(
+            oldRecord = record,
+            newRecord = updated,
+            action = GroupControlEvent.ACTION_ANNOUNCE,
+            deltaJson = GroupControlPayloadCodec.encodeNotice(GroupNoticePayload(notice))
+        )
+    }
+
+    /**
+     * Save [newRecord] and broadcast one owner-signed control event
+     * for it at the current key version. The roster hash commits to
+     * the name and announcement, so previous/resulting hashes differ
+     * exactly when the rename/notice changed them.
+     */
+    private fun publishOwnerControl(
+        oldRecord: GroupRecord,
+        newRecord: GroupRecord,
+        action: String,
+        deltaJson: String
+    ): GroupRecord? {
+        val ownNoise = ownNoiseKeyHex() ?: return null
+        val currentVersion = retainedKeyVersions(oldRecord.groupId).maxOrNull() ?: run {
+            Log.w(TAG, "publishOwnerControl: no key for ${oldRecord.groupId.take(16)}…")
+            return null
+        }
+        val previousHash = GroupChat.computeRosterHash(oldRecord, 1, currentVersion)
+            ?: return null
+        val resultingHash = GroupChat.computeRosterHash(newRecord, 1, currentVersion)
+            ?: return null
+        val event = GroupControlEvent(
+            action = action,
+            groupId = newRecord.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = ownNoise,
+            rosterRevision = newRecord.rosterRevision,
+            controlSequence = newRecord.controlSequence,
+            previousRosterHash = previousHash,
+            resultingRosterHash = resultingHash,
+            currentKeyVersion = currentVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = deltaJson
+        ).withSignature { data -> encryptionService.signData(data) } ?: run {
+            Log.w(TAG, "publishOwnerControl: signing failed")
+            return null
+        }
+        saveRecord(newRecord)
+        val sender = GroupMessageSender.getInstance(appContext as Application)
+        if (!sender.postControlEvent(event)) {
+            Log.w(TAG, "publishOwnerControl: $action post failed for ${newRecord.groupId.take(16)}…")
+            return null
+        }
+        Log.d(TAG, "publishOwnerControl: $action ${newRecord.groupId.take(16)}… seq ${newRecord.controlSequence}")
+        return newRecord
+    }
+
+    /**
+     * Member side: apply an authenticated owner rename. The handler
+     * has already verified owner sender + Ed25519 signature; ordering
+     * is enforced here. Returns true when applied (caller posts the
+     * system message).
+     */
+    fun applyOwnerRename(groupId: String, control: GroupControlEvent): Boolean {
+        val record = getRecord(groupId) ?: return false
+        if (!shouldApplyOwnerControl(
+                record.rosterRevision, record.controlSequence,
+                control.rosterRevision, control.controlSequence
+            )
+        ) {
+            Log.d(TAG, "rename ignored: ${groupId.take(16)}… seq ${control.controlSequence} not newer than ${record.controlSequence}")
+            return false
+        }
+        val name = GroupControlPayloadCodec.decodeRename(control.deltaJson)
+            ?.validNameOrNull() ?: return false
+        saveRecord(
+            record.copy(
+                groupName = name,
+                controlSequence = control.controlSequence
+            )
+        )
+        Log.d(TAG, "rename applied: ${groupId.take(16)}… seq ${control.controlSequence}")
+        return true
+    }
+
+    /** Member side: apply an authenticated owner notice. Blank clears. */
+    fun applyOwnerNotice(groupId: String, control: GroupControlEvent): Boolean {
+        val record = getRecord(groupId) ?: return false
+        if (!shouldApplyOwnerControl(
+                record.rosterRevision, record.controlSequence,
+                control.rosterRevision, control.controlSequence
+            )
+        ) {
+            Log.d(TAG, "notice ignored: ${groupId.take(16)}… seq ${control.controlSequence} not newer than ${record.controlSequence}")
+            return false
+        }
+        val text = GroupControlPayloadCodec.decodeNotice(control.deltaJson)
+            ?.validTextOrNull() ?: return false
+        saveRecord(
+            record.copy(
+                latestAnnouncement = text.takeIf { it.isNotEmpty() }?.let {
+                    GroupAnnouncement(
+                        text = it,
+                        rosterRevision = control.rosterRevision,
+                        controlSequence = control.controlSequence,
+                        timestamp = System.currentTimeMillis()
+                    )
+                },
+                controlSequence = control.controlSequence
+            )
+        )
+        Log.d(TAG, "notice applied: ${groupId.take(16)}… seq ${control.controlSequence}")
+        return true
+    }
+
+    /**
+     * Set this member's own per-group alias （群昵称） and broadcast it
+     * as [GroupControlEvent.ACTION_ALIAS]. Any ACTIVE member may set
+     * their own; blank clears. The alias is stored locally first
+     * (ConversationListPreferences), then broadcast sealed as this
+     * member — receivers authenticate it like a group message.
+     * Returns true when stored and posted.
+     */
+    fun setOwnGroupAlias(groupId: String, alias: String): Boolean {
+        val record = getRecord(groupId) ?: return false
+        val ownNoise = ownNoiseKeyHex() ?: return false
+        val self = record.memberForNoiseKey(ownNoise) ?: return false
+        if (self.status != GroupMemberStatus.ACTIVE ||
+            record.lifecycleStatus != GroupLifecycle.ACTIVE
+        ) {
+            return false
+        }
+        val prefs = ConversationListPreferences.getInstance(appContext)
+        val stored = prefs.groupAlias(groupId, ownNoise)
+        val version = nextGroupAliasVersion(
+            lastSentVersion = stored?.version ?: 0L,
+            nowEpochSeconds = System.currentTimeMillis() / 1000
+        )
+        val payload = GroupAliasPayload(alias = alias, version = version)
+        val validAlias = payload.validAliasOrNull() ?: return false
+        prefs.setGroupAlias(groupId, ownNoise, validAlias, version)
+        return postOwnGroupAlias(record, ownNoise, GroupAliasPayload(validAlias, version))
+    }
+
+    /**
+     * Re-broadcast this member's stored alias so members who joined
+     * (or were offline past the relay lookback) since it was set can
+     * learn it. Gated by the caller to at most once a day per group;
+     * the version is unchanged, so members who already have it drop
+     * the duplicate. No-op when no alias is set.
+     */
+    fun rebroadcastOwnGroupAlias(groupId: String): Boolean {
+        val record = getRecord(groupId) ?: return false
+        val ownNoise = ownNoiseKeyHex() ?: return false
+        val stored = ConversationListPreferences.getInstance(appContext)
+            .groupAlias(groupId, ownNoise) ?: return false
+        if (stored.alias.isBlank()) return false
+        return postOwnGroupAlias(
+            record, ownNoise, GroupAliasPayload(stored.alias, stored.version)
+        )
+    }
+
+    private fun postOwnGroupAlias(
+        record: GroupRecord,
+        ownNoise: String,
+        payload: GroupAliasPayload
+    ): Boolean {
+        val currentVersion = retainedKeyVersions(record.groupId).maxOrNull() ?: run {
+            Log.w(TAG, "alias send: no key for ${record.groupId.take(16)}…")
+            return false
+        }
+        val rosterHash = GroupChat.computeRosterHash(record, 1, currentVersion)
+            ?: return false
+        // ownerIdentity stays the group owner (the field names the
+        // group, as on the icon event); the envelope AAD sender is
+        // this member, which is how receivers authenticate the alias.
+        // No Ed25519 signature: invitee roster entries carry no
+        // signing key for receivers to verify against yet.
+        val event = GroupControlEvent(
+            action = GroupControlEvent.ACTION_ALIAS,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = record.rosterRevision,
+            controlSequence = record.controlSequence,
+            previousRosterHash = rosterHash,
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = currentVersion,
+            protocolVersion = GROUP_PROTOCOL_VERSION,
+            deltaJson = GroupControlPayloadCodec.encodeAlias(payload)
+        )
+        val sender = GroupMessageSender.getInstance(appContext as Application)
+        val posted = sender.postControlEvent(event, senderNoiseKeyHex = ownNoise)
+        Log.d(TAG, "alias send: ${record.groupId.take(16)}… v${payload.version} posted=$posted")
+        return posted
+    }
+
+    /**
+     * Member side: store an authenticated alias from [memberNoiseKeyHex].
+     * Newer version wins; blank clears. Returns true when stored.
+     */
+    fun acceptGroupAlias(
+        groupId: String,
+        memberNoiseKeyHex: String,
+        payload: GroupAliasPayload
+    ): Boolean {
+        val alias = payload.validAliasOrNull() ?: return false
+        val prefs = ConversationListPreferences.getInstance(appContext)
+        val stored = prefs.groupAlias(groupId, memberNoiseKeyHex)
+        if (!shouldAcceptGroupAlias(stored?.version ?: 0L, payload.version)) {
+            Log.d(TAG, "alias ignored: ${groupId.take(16)}… v${payload.version} not newer")
+            return false
+        }
+        prefs.setGroupAlias(groupId, memberNoiseKeyHex, alias, payload.version)
+        Log.d(TAG, "alias stored: ${groupId.take(16)}… member ${memberNoiseKeyHex.take(8)}… v${payload.version}")
+        return true
     }
 
     // MARK: - Create group (instant-add, plan v14)

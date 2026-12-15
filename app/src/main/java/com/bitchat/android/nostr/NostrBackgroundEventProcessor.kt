@@ -2,7 +2,11 @@ package com.bitchat.android.nostr
 
 import android.app.Application
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.GroupControlEvent
+import com.bitchat.android.model.groupControlSystemMessage
 import com.bitchat.android.model.groupJoinSystemMessage
+import com.bitchat.android.model.groupNoticeSystemText
+import com.bitchat.android.model.groupRenameSystemText
 import com.bitchat.android.model.inviteeJoinMessageText
 import com.bitchat.android.services.AppStateStore
 import com.bitchat.android.crypto.EncryptionService
@@ -78,6 +82,34 @@ internal class NostrBackgroundEventProcessor(
         },
         onGroupIcon = { groupId, payload ->
             groupIconManager.acceptIcon(groupId, payload)
+        },
+        onOwnerControlApplied = { groupId, action, text, controlSequence ->
+            // WeChat-style system message for an applied owner
+            // rename/notice. Notice notifies (WeChat @所有人 on
+            // posting); rename is quiet. Deterministic ID dedups
+            // replays. Wired here because control events arrive
+            // while no Activity exists.
+            scope.launch {
+                val record = groupKeyManager.getRecord(groupId)
+                val ownerName = record?.ownerEntry()?.noiseKeyHex
+                    ?.let { ContactDirectory.resolve(it).displayName }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Unknown"
+                val isNotice = action == GroupControlEvent.ACTION_ANNOUNCE
+                privateChatManager.handleIncomingPrivateMessageDurably(
+                    message = groupControlSystemMessage(
+                        groupId = groupId,
+                        controlSequence = controlSequence,
+                        text = if (isNotice) {
+                            groupNoticeSystemText(text)
+                        } else {
+                            groupRenameSystemText(ownerName, text)
+                        }
+                    ),
+                    suppressUnread = !isNotice,
+                    origin = PrivateMessageOrigin.NOSTR
+                )
+            }
         }
     )
     private val directMessageHandler = NostrDirectMessageHandler(
