@@ -6,7 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.model.GROUP_BUNDLE_DM_PREFIX
+import com.bitchat.android.model.GROUP_PULL_DM_PREFIX
 import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
+import com.bitchat.android.model.GroupPullCodec
+import com.bitchat.android.model.GroupPullRequest
 import com.bitchat.android.model.GroupChat
 import com.bitchat.android.model.GroupControlEvent
 import com.bitchat.android.model.GroupKeyBundle
@@ -862,5 +865,158 @@ class GroupKeyManagerTest {
         assertNull(manager.getRecord(record.groupId))
         assertNull(manager.keyBytes(record.groupId, 1))
         assertNull(manager.keyBytes(record.groupId, 2))
+    }
+
+    // MARK: - Pull recovery (S3)
+
+    // Fixture: this device is the owner (so bundles sign with the local
+    // key, same trick as the bundle tests above); member B is active,
+    // member C is removed. Local state holds v1; the v2 bundle is what
+    // a peer relays / the owner serves.
+    private fun pullFixture(): Triple<GroupRecord, GroupRecord, ByteArray> {
+        val ownNoise = manager.ownNoiseKeyHex()!!
+        val ownNostr = manager.ownNostrPubkeyHex()!!
+        val ownSigning = manager.ownSigningKeyHex()!!
+        fun record(revision: Long) = GroupRecord(
+            groupId = PULL_GROUP_ID,
+            groupName = "Pull Test",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = ownNoise,
+            members = listOf(
+                GroupMember(ownNoise, ownNostr, ownSigning, GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(fakeNoiseKey(0xB), "%064x".format(0xB1), "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2),
+                GroupMember(fakeNoiseKey(0xC), "%064x".format(0xC1), "", GroupRole.MEMBER, GroupMemberStatus.REMOVED, 1000L, 3)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = revision,
+            controlSequence = revision,
+            createdAt = 1000L
+        )
+        return Triple(record(1L), record(2L), ByteArray(32) { 7 })
+    }
+
+    private fun bundleContent(record: GroupRecord, keyVersion: Int, keyBytes: ByteArray): String {
+        val encryption = EncryptionService(context)
+        val rosterHash = GroupChat.computeRosterHash(record, 1, keyVersion)!!
+        val bundle = GroupKeyBundle(
+            groupId = record.groupId,
+            keyVersion = keyVersion,
+            keyHex = keyBytes.joinToString("") { "%02x".format(it) },
+            rosterRevision = record.rosterRevision,
+            rosterHash = rosterHash,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            previousKeyVersion = keyVersion - 1
+        ).withSignature { data -> encryption.signData(data) }!!
+        val snapshot = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = record.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = record.ownerNoiseKeyHex,
+            rosterRevision = record.rosterRevision,
+            controlSequence = record.controlSequence,
+            previousRosterHash = "",
+            resultingRosterHash = rosterHash,
+            currentKeyVersion = keyVersion,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature { data -> encryption.signData(data) }!!
+        return GROUP_BUNDLE_DM_PREFIX + Base64.encodeToString(
+            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot)).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+    }
+
+    @Test
+    fun `peer-served bundle from active member advances a known group`() {
+        val (rev1, rev2, key2) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        var advancedGroup: String? = null
+        manager.onBundleAdvanced = { advancedGroup = it }
+
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xB))
+        assertTrue(manager.tryConsumeBundle(peerId, null, bundleContent(rev2, 2, key2)))
+
+        assertEquals(2L, manager.getRecord(rev1.groupId)?.rosterRevision)
+        assertTrue(manager.keyBytes(rev1.groupId, 2)!!.contentEquals(key2))
+        assertEquals(rev1.groupId, advancedGroup)
+    }
+
+    @Test
+    fun `peer-served bundle from removed member is rejected`() {
+        val (rev1, rev2, key2) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xC))
+        assertTrue(manager.tryConsumeBundle(peerId, null, bundleContent(rev2, 2, key2)))
+
+        assertEquals(1L, manager.getRecord(rev1.groupId)?.rosterRevision)
+        assertNull(manager.keyBytes(rev1.groupId, 2))
+    }
+
+    @Test
+    fun `peer-served bundle with substituted owner signing key is rejected`() {
+        val (rev1, rev2, key2) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        // Snapshot claims a different owner signing key than our local
+        // record: a forged roster must not substitute its own anchor.
+        val forged = rev2.copy(
+            members = rev2.members.map { member ->
+                if (member.role == GroupRole.OWNER) {
+                    member.copy(ed25519SigningKeyHex = fakeNoiseKey(0xF))
+                } else {
+                    member
+                }
+            }
+        )
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xB))
+        assertTrue(manager.tryConsumeBundle(peerId, null, bundleContent(forged, 2, key2)))
+        assertEquals(1L, manager.getRecord(rev1.groupId)?.rosterRevision)
+        assertNull(manager.keyBytes(rev1.groupId, 2))
+    }
+
+    @Test
+    fun `pull request from active member behind is served a bundle, removed and stranger are not`() {
+        val (rev1, _, _) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        val sent = mutableListOf<Pair<String, String>>()
+        manager.groupDmSender = GroupKeyManager.GroupDmSender { content, nostrPubkey, _ ->
+            sent += content to nostrPubkey
+            true
+        }
+        fun pullContent(knownVersion: Int) = GROUP_PULL_DM_PREFIX + Base64.encodeToString(
+            GroupPullCodec.encode(
+                GroupPullRequest(rev1.groupId, knownVersion, 0L, System.currentTimeMillis())
+            ).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+
+        // Active member B, behind (knows v0): served.
+        assertTrue(manager.tryConsumePullRequest(null, "%064x".format(0xB1), pullContent(0)))
+        assertEquals(1, sent.size)
+        assertTrue(sent[0].first.startsWith(GROUP_BUNDLE_DM_PREFIX))
+        assertEquals("%064x".format(0xB1), sent[0].second)
+
+        // Same member again immediately: rate-limited.
+        assertTrue(manager.tryConsumePullRequest(null, "%064x".format(0xB1), pullContent(0)))
+        assertEquals(1, sent.size)
+
+        // Removed member C: nothing.
+        assertTrue(manager.tryConsumePullRequest(null, "%064x".format(0xC1), pullContent(0)))
+        assertEquals(1, sent.size)
+
+        // Stranger pubkey: nothing.
+        assertTrue(manager.tryConsumePullRequest(null, "%064x".format(0x99), pullContent(0)))
+        assertEquals(1, sent.size)
+
+        // Plain DM is not a pull request.
+        assertFalse(manager.tryConsumePullRequest(null, "%064x".format(0xB1), "hello"))
+    }
+
+    companion object {
+        private val PULL_GROUP_ID = GroupChat.generateGroupId()
     }
 }

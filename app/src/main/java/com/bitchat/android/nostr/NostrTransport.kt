@@ -48,7 +48,79 @@ class NostrTransport(
     // MARK: - Transport Interface Methods
     
     val myPeerID: String get() = senderPeerID
-    
+
+    /**
+     * Send one group DM (pull request / bundle response, S3) directly
+     * to a roster member's Nostr pubkey. Group members are not
+     * necessarily mutual favorites, so this bypasses the favorites
+     * resolution [sendPrivateMessage] requires — the caller
+     * (GroupKeyManager) does roster authorization before sending and
+     * before accepting anything back. The embedded recipient/sender
+     * peer IDs derive from the roster Noise keys, same derivation the
+     * mesh path uses. Returns false when the packet cannot be built;
+     * true means gift wraps were handed to the relay manager (relay
+     * acceptance is logged, not returned).
+     */
+    fun sendGroupDm(
+        content: String,
+        recipientNostrPubkeyHex: String,
+        recipientNoiseKeyHex: String,
+        senderNoiseKeyHex: String?
+    ): Boolean {
+        val recipientHex = ContactIdentityResolver.nostrPubkeyHex(recipientNostrPubkeyHex)
+            ?: run {
+                Log.w(TAG, "sendGroupDm: recipient pubkey malformed")
+                return false
+            }
+        val recipientPeerID = ContactIdentityResolver.peerIdForNoiseKeyHex(recipientNoiseKeyHex)
+            ?: run {
+                Log.w(TAG, "sendGroupDm: recipient noise key malformed")
+                return false
+            }
+        val ownPeerID = senderNoiseKeyHex
+            ?.let { ContactIdentityResolver.peerIdForNoiseKeyHex(it) }
+            ?: senderPeerID.takeIf { it.isNotBlank() }
+            ?: run {
+                Log.w(TAG, "sendGroupDm: own peer ID unknown")
+                return false
+            }
+        val senderIdentity = NostrIdentityBridge.getCurrentNostrIdentity(context)
+            ?: run {
+                Log.e(TAG, "sendGroupDm: no Nostr identity available")
+                return false
+            }
+        val embedded = NostrEmbeddedBitChat.encodePMForNostr(
+            content = content,
+            messageID = UUID.randomUUID().toString(),
+            recipientPeerID = recipientPeerID,
+            senderPeerID = ownPeerID
+        ) ?: run {
+            Log.e(TAG, "sendGroupDm: failed to embed PM packet")
+            return false
+        }
+        val giftWraps = NostrProtocol.createPrivateMessage(
+            content = embedded,
+            recipientPubkey = recipientHex,
+            senderIdentity = senderIdentity
+        )
+        giftWraps.forEach { event ->
+            NostrRelayManager.registerPendingGiftWrap(event.id)
+            NostrRelayManager.getInstance(context).sendEvent(event) { result ->
+                when (result) {
+                    is RelayAckResult.Accepted ->
+                        Log.i(TAG, "group DM gift wrap accepted by relay ${result.relayUrl}")
+                    is RelayAckResult.Rejected ->
+                        Log.w(TAG, "group DM gift wrap rejected by all relays: ${result.reason}")
+                    RelayAckResult.Timeout ->
+                        Log.w(TAG, "group DM gift wrap: no relay answered")
+                    RelayAckResult.NoRelayConnected ->
+                        Log.w(TAG, "group DM gift wrap: no relay connected at send time")
+                }
+            }
+        }
+        return giftWraps.isNotEmpty()
+    }
+
     fun sendPrivateMessage(
         content: String,
         to: String,

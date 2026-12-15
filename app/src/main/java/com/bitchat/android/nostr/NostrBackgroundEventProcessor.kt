@@ -89,10 +89,26 @@ internal class NostrBackgroundEventProcessor(
         repo = geohashRepository,
         dataManager = dataManager,
         groupBundleConsumer = groupKeyManager,
-        groupRemovalNoticeConsumer = groupKeyManager
+        groupRemovalNoticeConsumer = groupKeyManager,
+        groupPullRequestConsumer = groupKeyManager
     )
 
     init {
+        // Pull recovery (S3) wiring, process-owned so it works with no
+        // Activity: direct gift-wrap DMs to roster members (who may not
+        // be contacts), and a subscription re-open after a bundle
+        // advances so the relay lookback re-delivers dropped messages.
+        groupKeyManager.groupDmSender = GroupKeyManager.GroupDmSender { content, nostrPubkeyHex, noiseKeyHex ->
+            NostrTransport.getInstance(application).sendGroupDm(
+                content = content,
+                recipientNostrPubkeyHex = nostrPubkeyHex,
+                recipientNoiseKeyHex = noiseKeyHex,
+                senderNoiseKeyHex = groupKeyManager.ownNoiseKeyHex()
+            )
+        }
+        groupKeyManager.onBundleAdvanced = { groupId ->
+            NostrBackgroundRuntime.resubscribeGroup(groupId)
+        }
         // Keep the headless state aligned with messages sent or received through other transports.
         // This preserves duplicate detection and focused-conversation behavior without retaining UI.
         scope.launch {

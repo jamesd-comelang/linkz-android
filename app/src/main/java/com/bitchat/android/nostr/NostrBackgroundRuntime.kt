@@ -66,6 +66,38 @@ object NostrBackgroundRuntime {
         refreshGroupSubscriptions()
         observeSelectedChannel()
         startPresenceScheduler()
+        // Pull recovery (S3) app-start check: heals a group whose last
+        // bundle sync is stale or that saw a newer key version before
+        // shutdown. Delayed so relays have a chance to connect; the
+        // per-attempt timeout covers a slow connect either way.
+        scope.launch {
+            delay(10_000)
+            GroupKeyManager.getInstance(application).healAllOnAppStart()
+        }
+    }
+
+    /**
+     * Re-open one group's broadcast subscription so the 48h relay
+     * lookback re-delivers stored events. Called after pull recovery
+     * lands a newer bundle: messages dropped under the newer key
+     * version are still on relays, and their event IDs were forgotten
+     * by the handler, so this re-fetch actually delivers them.
+     * Already-accepted messages dedup downstream by message ID.
+     */
+    fun resubscribeGroup(groupId: String) {
+        if (!initialized) return
+        subscriptions.unsubscribe(groupSubscriptionId(groupId))
+        scope.launch {
+            // Let the CLOSE frame be queued before replacing the ID.
+            delay(100)
+            subscriptions.subscribeGroupMessages(
+                groupId = groupId,
+                sinceMs = System.currentTimeMillis() - 172_800_000L,
+                id = groupSubscriptionId(groupId),
+                handler = { event -> eventProcessor.onGroupMessage(event) }
+            )
+            activeGroupIds += groupId
+        }
     }
 
     fun resetSubscriptions() {

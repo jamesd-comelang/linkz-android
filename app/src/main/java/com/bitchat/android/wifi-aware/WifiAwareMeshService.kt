@@ -207,6 +207,10 @@ class WifiAwareMeshService(private val context: Context) : MeshService, Transpor
         // consumed by the key manager instead of reaching the DM transcript.
         meshCore.groupRemovalNoticeConsumer =
             com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
+        // Group chat: pull-request DMs (S3) arriving over this transport
+        // are consumed by the key manager instead of reaching the transcript.
+        meshCore.groupPullRequestConsumer =
+            com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
         fragmentingSender = FragmentingPacketSender(serviceScope, meshCore.fragmentManager, TAG)
     }
 

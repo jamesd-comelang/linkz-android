@@ -113,7 +113,18 @@ class GroupMessageHandler(
                 val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull()
                     ?: return@launch
                 if (!GroupChat.isKeyVersionRetained(envelope.keyVersion, currentVersion)) {
-                    Log.d(TAG, "dropping group message under retired/unknown key v${envelope.keyVersion}")
+                    if (envelope.keyVersion > currentVersion) {
+                        // Newer than we hold: we missed a rotation. Drop
+                        // the message (no undecrypted queue) but forget
+                        // its event ID so the relay lookback re-delivers
+                        // it after pull recovery lands the bundle, and
+                        // signal the key manager to start that pull.
+                        Log.d(TAG, "dropping group message under newer key v${envelope.keyVersion} (hold v$currentVersion); pull recovery")
+                        NostrEventDeduplicator.getInstance().forget(event.id)
+                        keyManager.noteNewerKeyVersion(groupId, envelope.keyVersion)
+                    } else {
+                        Log.d(TAG, "dropping group message under retired key v${envelope.keyVersion}")
+                    }
                     return@launch
                 }
                 val member = record.memberForNostrPubkey(event.pubkey.lowercase())
@@ -227,7 +238,15 @@ class GroupMessageHandler(
         }
         val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull() ?: return
         if (!GroupChat.isKeyVersionRetained(envelope.keyVersion, currentVersion)) {
-            Log.d(TAG, "dropping control event under retired/unknown key v${envelope.keyVersion}")
+            if (envelope.keyVersion > currentVersion) {
+                // Same pull-recovery signal as messages: a control
+                // event under a newer key proves a missed rotation.
+                Log.d(TAG, "dropping control event under newer key v${envelope.keyVersion} (hold v$currentVersion); pull recovery")
+                NostrEventDeduplicator.getInstance().forget(event.id)
+                keyManager.noteNewerKeyVersion(groupId, envelope.keyVersion)
+            } else {
+                Log.d(TAG, "dropping control event under retired key v${envelope.keyVersion}")
+            }
             return
         }
         val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: return

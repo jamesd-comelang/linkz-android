@@ -2164,6 +2164,10 @@ class ChatViewModel(
         if (com.bitchat.android.model.GroupChat.isValidGroupId(conversationID)) {
             maybeFetchGroupMemberProfiles(conversationID)
             groupIconManager.scheduleIconCheck(conversationID)
+            // Pull recovery (S3): opening the group heals a missed
+            // rotation when the last sync is stale or a newer key
+            // version was seen — gated inside, never on every open.
+            try { groupKeyManager.maybeHealOnOpen(conversationID) } catch (_: Exception) { }
         } else {
             maybeFetchPeerProfile(peerID)
         }
