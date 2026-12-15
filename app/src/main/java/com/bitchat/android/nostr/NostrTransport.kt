@@ -402,7 +402,18 @@ class NostrTransport(
     private fun sendEmbeddedPacket(embedded: String, to: String, kind: String) {
         transportScope.launch {
             try {
+                // Profile packets may also resolve through a shared group
+                // roster: two group members need not be contacts, and the
+                // roster already carries each member's Nostr pubkey. DM,
+                // media, and ack routing stay contacts-only.
                 val recipientNostrPubkey = resolveNostrPublicKey(to)
+                    ?: if (kind == "profile") {
+                        com.bitchat.android.services.GroupKeyManager
+                            .getInstance(context)
+                            .nostrPubkeyHexForGroupMemberPeerId(to)
+                    } else {
+                        null
+                    }
                 if (recipientNostrPubkey == null) {
                     Log.w(TAG, "No Nostr public key found for $kind packet to: $to")
                     return@launch

@@ -346,6 +346,31 @@ class GroupKeyManager private constructor(
 
     fun getRecord(groupId: String): GroupRecord? = _groupRecords.value[groupId]
 
+    /**
+     * Peer ID for a Nostr pubkey that belongs to an active member of a
+     * group we are also an active member of, or null. Group adds are
+     * owner-contacts-only, so two members may not be contacts with each
+     * other; the roster is then the only identity source for profile
+     * sync between them. Fail closed: non-members, removed members, and
+     * groups we have left/been removed from resolve to null.
+     */
+    fun peerIdForGroupMemberNostrPubkey(nostrPubkey: String): String? {
+        val targetHex = ContactIdentityResolver.nostrPubkeyHex(nostrPubkey) ?: return null
+        return groupMemberPeerIdForNostrPubkey(
+            _groupRecords.value.values, ownNoiseKeyHex(), targetHex
+        )
+    }
+
+    /**
+     * Nostr pubkey hex for a peer ID that belongs to an active member of
+     * a group we are also an active member of, or null. Same scope and
+     * fail-closed rules as [peerIdForGroupMemberNostrPubkey].
+     */
+    fun nostrPubkeyHexForGroupMemberPeerId(peerId: String): String? =
+        groupMemberNostrPubkeyHexForPeerId(
+            _groupRecords.value.values, ownNoiseKeyHex(), peerId
+        )
+
     fun saveRecord(record: GroupRecord) {
         synchronized(recordsLock) {
             val updated = _groupRecords.value.toMutableMap()
@@ -1956,4 +1981,54 @@ class GroupKeyManager private constructor(
 
     fun saveHighestSequences(sequences: Map<String, Long>) =
         dataManager.saveGroupHighestSequences(sequences)
+}
+
+/**
+ * Active members (excluding self) of groups where [ownNoiseKeyHex] is
+ * also an active member. Shared scope for roster-based identity
+ * resolution: profile sync between group members who are not contacts.
+ * Fail closed when own identity is unknown.
+ */
+internal fun sharedGroupMembers(
+    records: Collection<GroupRecord>,
+    ownNoiseKeyHex: String?
+): List<GroupMember> {
+    if (ownNoiseKeyHex.isNullOrBlank()) return emptyList()
+    return records
+        .filter { record ->
+            record.members.any { member ->
+                member.status == GroupMemberStatus.ACTIVE &&
+                    member.noiseKeyHex.equals(ownNoiseKeyHex, ignoreCase = true)
+            }
+        }
+        .flatMap { it.members }
+        .filter { member ->
+            member.status == GroupMemberStatus.ACTIVE &&
+                !member.noiseKeyHex.equals(ownNoiseKeyHex, ignoreCase = true)
+        }
+}
+
+/** Peer ID for [nostrPubkeyHex] among shared-group members, or null. */
+internal fun groupMemberPeerIdForNostrPubkey(
+    records: Collection<GroupRecord>,
+    ownNoiseKeyHex: String?,
+    nostrPubkeyHex: String
+): String? {
+    val member = sharedGroupMembers(records, ownNoiseKeyHex).firstOrNull {
+        it.nostrPubkeyHex.equals(nostrPubkeyHex, ignoreCase = true)
+    } ?: return null
+    return ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+}
+
+/** Nostr pubkey hex for [peerId] among shared-group members, or null. */
+internal fun groupMemberNostrPubkeyHexForPeerId(
+    records: Collection<GroupRecord>,
+    ownNoiseKeyHex: String?,
+    peerId: String
+): String? {
+    val member = sharedGroupMembers(records, ownNoiseKeyHex).firstOrNull {
+        ContactIdentityResolver.peerIdForNoiseKeyHex(it.noiseKeyHex)
+            ?.equals(peerId, ignoreCase = true) == true
+    } ?: return null
+    return member.nostrPubkeyHex.lowercase().takeIf { it.isNotBlank() }
 }

@@ -1016,6 +1016,73 @@ class GroupKeyManagerTest {
         assertFalse(manager.tryConsumePullRequest(null, "%064x".format(0xB1), "hello"))
     }
 
+    // MARK: - Roster-scoped identity resolution (profile sync)
+
+    private fun rosterMember(
+        noiseSeed: Int,
+        nostrSeed: Int,
+        status: GroupMemberStatus = GroupMemberStatus.ACTIVE
+    ) = GroupMember(
+        noiseKeyHex = fakeNoiseKey(noiseSeed),
+        nostrPubkeyHex = fakeNoiseKey(nostrSeed),
+        ed25519SigningKeyHex = fakeNoiseKey(noiseSeed + 1000),
+        status = status
+    )
+
+    private fun rosterRecord(members: List<GroupMember>) = GroupRecord(
+        groupId = "group_" + "a".repeat(64),
+        groupName = "Group Chat(3)",
+        ownerNoiseKeyHex = members.first().noiseKeyHex,
+        members = members
+    )
+
+    @Test
+    fun `group member resolves by nostr pubkey and peer id without contact`() {
+        val own = rosterMember(1, 101)
+        val other = rosterMember(2, 102)
+        val records = listOf(rosterRecord(listOf(own, other)))
+
+        assertEquals(
+            ContactIdentityResolver.peerIdForNoiseKeyHex(other.noiseKeyHex),
+            groupMemberPeerIdForNostrPubkey(records, own.noiseKeyHex, other.nostrPubkeyHex)
+        )
+        assertEquals(
+            other.nostrPubkeyHex,
+            groupMemberNostrPubkeyHexForPeerId(
+                records, own.noiseKeyHex,
+                ContactIdentityResolver.peerIdForNoiseKeyHex(other.noiseKeyHex)!!
+            )
+        )
+    }
+
+    @Test
+    fun `roster resolution fails closed for strangers removed and left groups`() {
+        val own = rosterMember(1, 101)
+        val removed = rosterMember(2, 102, GroupMemberStatus.REMOVED)
+        val strangerHex = fakeNoiseKey(999)
+
+        // Removed member does not resolve.
+        val withRemoved = listOf(rosterRecord(listOf(own, removed)))
+        assertNull(groupMemberPeerIdForNostrPubkey(withRemoved, own.noiseKeyHex, removed.nostrPubkeyHex))
+        // Stranger does not resolve.
+        assertNull(groupMemberPeerIdForNostrPubkey(withRemoved, own.noiseKeyHex, strangerHex))
+        // We are removed from the group: nobody in it resolves for us.
+        val ownRemoved = rosterMember(1, 101, GroupMemberStatus.REMOVED)
+        val active = rosterMember(2, 102)
+        val leftGroup = listOf(rosterRecord(listOf(ownRemoved, active)))
+        assertNull(groupMemberPeerIdForNostrPubkey(leftGroup, own.noiseKeyHex, active.nostrPubkeyHex))
+        assertNull(
+            groupMemberNostrPubkeyHexForPeerId(
+                leftGroup, own.noiseKeyHex,
+                ContactIdentityResolver.peerIdForNoiseKeyHex(active.noiseKeyHex)!!
+            )
+        )
+        // Unknown own identity resolves nothing; self never resolves.
+        val records = listOf(rosterRecord(listOf(own, active)))
+        assertNull(groupMemberPeerIdForNostrPubkey(records, null, active.nostrPubkeyHex))
+        assertNull(groupMemberPeerIdForNostrPubkey(records, own.noiseKeyHex, own.nostrPubkeyHex))
+    }
+
     companion object {
         private val PULL_GROUP_ID = GroupChat.generateGroupId()
     }

@@ -464,13 +464,14 @@ class NostrDirectMessageHandler(
                 handleFileTransferPayload(completed, conversationID, senderNickname, timestamp, senderPubkey)
             }
             // Profile sync (lazy avatar sync): only for peers we know. The
-            // sender's Nostr pubkey must resolve to a mesh peer ID (a
-            // favorite) — conversationID here is a `nostr_<hex>` key, not the
+            // sender's Nostr pubkey must resolve to a mesh peer ID — a
+            // favorite, or an active member of a group we also belong to
+            // (two members need not be contacts; the roster carries their
+            // keys). conversationID here is a `nostr_<hex>` key, not the
             // peer ID, and strangers resolve to null and are ignored.
             // Background, low priority; malformed payloads are dropped.
             NoisePayloadType.PROFILE_REQUEST -> {
-                val peerID = com.bitchat.android.favorites.FavoritesPersistenceService.shared
-                    .findPeerIDForNostrPubkey(senderPubkey) ?: return
+                val peerID = profilePeerIdForSender(senderPubkey) ?: return
                 val cachedVersion =
                     com.bitchat.android.model.ProfileSync.decodeRequest(payload.data)
                         ?: return
@@ -479,8 +480,7 @@ class NostrDirectMessageHandler(
             }
 
             NoisePayloadType.PROFILE_ANNOUNCE -> {
-                val peerID = com.bitchat.android.favorites.FavoritesPersistenceService.shared
-                    .findPeerIDForNostrPubkey(senderPubkey) ?: return
+                val peerID = profilePeerIdForSender(senderPubkey) ?: return
                 val announce =
                     com.bitchat.android.model.ProfileSync.decodeAnnounce(payload.data)
                         ?: return
@@ -489,15 +489,13 @@ class NostrDirectMessageHandler(
             }
 
             NoisePayloadType.PROFILE_RESPONSE -> {
-                val peerID = com.bitchat.android.favorites.FavoritesPersistenceService.shared
-                    .findPeerIDForNostrPubkey(senderPubkey) ?: return
+                val peerID = profilePeerIdForSender(senderPubkey) ?: return
                 val profileSync = com.bitchat.android.services.ProfileSyncManager.getInstance(application)
                 profileSync.onProfileResponse(peerID, payload.data)
             }
 
             NoisePayloadType.PROFILE_RESPONSE_CHUNK -> {
-                val peerID = com.bitchat.android.favorites.FavoritesPersistenceService.shared
-                    .findPeerIDForNostrPubkey(senderPubkey) ?: return
+                val peerID = profilePeerIdForSender(senderPubkey) ?: return
                 val profileSync = com.bitchat.android.services.ProfileSyncManager.getInstance(application)
                 profileSync.onProfileChunk(peerID, payload.data)
             }
@@ -508,6 +506,22 @@ class NostrDirectMessageHandler(
             NoisePayloadType.PEER_STATE -> Unit // Peer state is bound to a live mesh Noise generation.
         }
     }
+
+    /**
+     * Peer ID for a profile-sync sender: a known favorite, or an active
+     * member of a group we also belong to (roster-scoped, fail closed
+     * for strangers and removed members).
+     */
+    private fun profilePeerIdForSender(senderPubkey: String): String? =
+        com.bitchat.android.favorites.FavoritesPersistenceService.shared
+            .findPeerIDForNostrPubkey(senderPubkey)
+            ?: try {
+                com.bitchat.android.services.GroupKeyManager
+                    .getInstance(application)
+                    .peerIdForGroupMemberNostrPubkey(senderPubkey)
+            } catch (_: Exception) {
+                null
+            }
 
     private suspend fun handleFavoriteControl(
         control: FavoriteControlMessage,
