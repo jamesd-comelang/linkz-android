@@ -327,7 +327,10 @@ fun LinkzChatRow(
     subtitle: String? = null,
     isMuted: Boolean = false,
     // Cached profile photo of this peer (from background profile sync).
-    photo: androidx.compose.ui.graphics.ImageBitmap? = null
+    photo: androidx.compose.ui.graphics.ImageBitmap? = null,
+    // Group chats only: member tiles for the WeChat-style composite
+    // group icon. Null (DMs, channels) keeps the single avatar.
+    groupTiles: List<GroupIconTile>? = null
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -342,7 +345,11 @@ fun LinkzChatRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box {
-                    LinkzAvatar(name = name, color = avatarColor, photo = photo)
+                    if (!groupTiles.isNullOrEmpty()) {
+                        LinkzGroupIcon(tiles = groupTiles)
+                    } else {
+                        LinkzAvatar(name = name, color = avatarColor, photo = photo)
+                    }
                     if (unreadCount > 0 && !isMuted) {
                         LinkzUnreadBadge(
                             count = unreadCount,

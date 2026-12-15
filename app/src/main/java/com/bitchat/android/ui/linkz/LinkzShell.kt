@@ -601,6 +601,31 @@ private fun LinkzChatsTab(
     val peerPhotos by viewModel.peerPhotos.collectAsStateWithLifecycle()
     // Cached profile nicknames of peers (background profile sync).
     val peerProfileNicknames by viewModel.peerProfileNicknames.collectAsStateWithLifecycle()
+    // Group rosters, for the WeChat-style composite group icon on
+    // group rows. Tiles are rebuilt only when a roster, a cached
+    // photo/nickname, or our own nickname changes; building them is
+    // pure map lookups over data already in memory.
+    val groupRecords by viewModel.groupRecords.collectAsStateWithLifecycle()
+    val ownNickname by viewModel.nickname.collectAsStateWithLifecycle()
+    // Our own photo is a disk read; reload it only when our nickname
+    // changes (profile edits bump both), not on every roster/photo
+    // flow update below.
+    val ownPhoto = remember(ownNickname) { viewModel.loadAvatarBitmap() }
+    val groupIconTiles = remember(
+        groupRecords, peerPhotos, peerProfileNicknames, ownNickname, ownPhoto
+    ) {
+        val ownNoise = viewModel.ownGroupNoiseKeyHex()
+        groupRecords.mapValues { (_, record) ->
+            buildGroupIconTiles(
+                record = record,
+                ownNoiseKeyHex = ownNoise,
+                ownNickname = ownNickname,
+                ownPhoto = ownPhoto,
+                peerPhotos = peerPhotos,
+                peerProfileNicknames = peerProfileNicknames
+            )
+        }
+    }
     // Same people list as the Contacts tab: nearby peers plus past
     // conversations, deduped, blocked peers left out. Powers the New
     // Chat picker and Add by ID matching.
@@ -981,7 +1006,8 @@ private fun LinkzChatsTab(
                 LinkzSwipeableChatRow(
                     summary = summary,
                     viewModel = viewModel,
-                    photo = peerPhotos[summary.conversationID]
+                    photo = peerPhotos[summary.conversationID],
+                    groupTiles = groupIconTiles[summary.conversationID]
                 )
             }
             if (filtered.isEmpty() && joinedChannels.isEmpty()) {
@@ -1024,7 +1050,10 @@ private fun LinkzSwipeableChatRow(
     viewModel: ChatViewModel,
     // Cached profile photo of this peer (from background profile sync),
     // passed down from the Chats tab, which collects the photos flow.
-    photo: androidx.compose.ui.graphics.ImageBitmap? = null
+    photo: androidx.compose.ui.graphics.ImageBitmap? = null,
+    // Group chats only: member tiles for the composite group icon,
+    // built by the Chats tab from the roster. Null for DMs.
+    groupTiles: List<GroupIconTile>? = null
 ) {
     val scope = rememberCoroutineScope()
     val dismissState = rememberSwipeToDismissBoxState(
@@ -1099,6 +1128,7 @@ private fun LinkzSwipeableChatRow(
             avatarColor = linkzAvatarColor(summary.conversationID),
             isMuted = summary.isMuted,
             photo = photo,
+            groupTiles = groupTiles,
             onClick = { viewModel.showPrivateChatSheet(summary.conversationID) }
         )
     }

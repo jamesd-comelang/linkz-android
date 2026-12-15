@@ -1036,6 +1036,9 @@ class ChatViewModel(
         return groupKeyManager.addCandidates(groupId)
     }
 
+    /** Our own Noise key hex, for marking self in a group roster. */
+    fun ownGroupNoiseKeyHex(): String? = groupKeyManager.ownNoiseKeyHex()
+
     /** True when this device is the owner of [groupId]. */
     fun isGroupOwner(groupId: String): Boolean {
         val record = groupKeyManager.getRecord(groupId) ?: return false
