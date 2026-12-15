@@ -1189,7 +1189,7 @@ class ChatViewModel(
         conversationListPreferences.groupRemarks
     val groupBackgrounds: StateFlow<Map<String, String>> =
         conversationListPreferences.groupBackgrounds
-    val groupAliases: StateFlow<
+    internal val groupAliases: StateFlow<
         Map<String, Map<String, com.bitchat.android.services.ConversationListPreferences.GroupAliasEntry>>
         > = conversationListPreferences.groupAliases
 
