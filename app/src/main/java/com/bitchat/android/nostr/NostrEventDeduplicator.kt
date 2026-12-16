@@ -169,6 +169,25 @@ class NostrEventDeduplicator(
      * Get the current size of the cache
      */
     fun size(): Int = nodeMap.size
+
+    /**
+     * Forget one event ID so a later re-delivery is processed again.
+     * Group pull recovery (S3) needs this: a message dropped under a
+     * newer key version must be re-delivered by the relay lookback
+     * after the bundle lands, not swallowed as a duplicate. Only the
+     * group handler calls this, only for events it dropped for that
+     * reason; message-ID dedup downstream still prevents double
+     * delivery of anything actually accepted.
+     */
+    fun forget(eventId: String) {
+        synchronized(lruLock) {
+            val node = nodeMap.remove(eventId) ?: return
+            node.prev?.next = node.next
+            node.next?.prev = node.prev
+            node.prev = null
+            node.next = null
+        }
+    }
     
     // MARK: - Private LRU Implementation Methods
     

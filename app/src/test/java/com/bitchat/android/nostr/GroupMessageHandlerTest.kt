@@ -183,6 +183,42 @@ class GroupMessageHandlerTest {
     }
 
     @Test
+    fun `message under a newer key version drops and records pull state`() {
+        // We are a member here, not the owner: a v2 message while we
+        // hold v1 proves a missed rotation (S3). The message drops,
+        // and pull state records the sighting so recovery can heal.
+        val ownNoise = keyManager.ownNoiseKeyHex()!!
+        val ownNostr = keyManager.ownNostrPubkeyHex()!!
+        val record = GroupRecord(
+            groupId = GroupChat.generateGroupId(),
+            groupName = "Member Group",
+            lifecycleStatus = GroupLifecycle.ACTIVE,
+            ownerNoiseKeyHex = "a".repeat(64),
+            members = listOf(
+                GroupMember("a".repeat(64), "b".repeat(64), "c".repeat(64), GroupRole.OWNER, GroupMemberStatus.ACTIVE, 1000L, 1),
+                GroupMember(ownNoise, ownNostr, "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 2),
+                GroupMember(senderNoise, senderIdentity.publicKeyHex, "", GroupRole.MEMBER, GroupMemberStatus.ACTIVE, 1000L, 3)
+            ),
+            latestAnnouncement = null,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            createdAt = 1000L
+        )
+        keyManager.storeKeyVersion(record.groupId, 1, keyBytes, 1L)
+        keyManager.saveRecord(record)
+
+        val wire = sealMessage(record.groupId, senderNoise, 1L, "hi", keyVersion = 2)
+        handler.onEvent(buildEvent(senderIdentity, record.groupId, wire))
+
+        assertEquals(0, delivered.size)
+        val pullState = com.bitchat.android.ui.DataManager(
+            ApplicationProvider.getApplicationContext<Context>()
+        ).loadGroupPullState()
+        assertTrue(pullState != null && pullState.contains(record.groupId))
+        assertTrue(pullState!!.contains("\"pendingKeyVersion\":2"))
+    }
+
+    @Test
     fun `tampered ciphertext is dropped`() {
         val record = buildGroup()
         val wire = sealMessage(record.groupId, senderNoise, 1L, "hi")

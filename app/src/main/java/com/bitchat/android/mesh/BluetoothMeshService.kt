@@ -673,6 +673,11 @@ class BluetoothMeshService(private val context: Context) : TransportBridgeServic
         messageHandler.groupRemovalNoticeConsumer =
             com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
 
+        // Group chat: pull-request DMs (S3) arriving over BLE are
+        // consumed by the key manager instead of reaching the transcript.
+        messageHandler.groupPullRequestConsumer =
+            com.bitchat.android.services.GroupKeyManager.getInstance(context.applicationContext)
+
         // BluetoothConnectionManager delegates
         connectionManager.delegate = object : BluetoothConnectionManagerDelegate {
         override fun onPacketReceived(

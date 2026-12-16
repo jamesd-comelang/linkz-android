@@ -37,6 +37,18 @@ import com.bitchat.android.model.GROUP_PROTOCOL_VERSION
 import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
 import com.bitchat.android.model.GroupBundleConsumer
 import com.bitchat.android.model.GroupJoinPayload
+import com.bitchat.android.model.GROUP_PULL_ATTEMPT_TIMEOUT_MS
+import com.bitchat.android.model.GROUP_PULL_CHAIN_COOLDOWN_MS
+import com.bitchat.android.model.GROUP_PULL_DM_PREFIX
+import com.bitchat.android.model.GroupPullCodec
+import com.bitchat.android.model.GroupPullDecision
+import com.bitchat.android.model.GroupPullRateLimiter
+import com.bitchat.android.model.GroupPullRequest
+import com.bitchat.android.model.GroupPullRequestConsumer
+import com.bitchat.android.model.authorizeGroupPull
+import com.bitchat.android.model.groupPullResponderOrder
+import com.bitchat.android.model.shouldPullOnNewerVersion
+import com.bitchat.android.model.shouldPullOnOpenOrStart
 import com.bitchat.android.model.groupDefaultName
 import com.bitchat.android.model.isDefaultGroupName
 import com.bitchat.android.nostr.NostrIdentityBridge
@@ -48,6 +60,8 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,13 +79,14 @@ import kotlinx.coroutines.flow.asStateFlow
  * [DataManager] prefs `group_records`.
  *
  * S1 limits, stated plainly:
- * - Push only: a member who misses the push has no pull recovery yet (S4).
  * - Bundle verification authenticates the sender through the DM channel
  *   (gift-wrap seal / Noise session) plus the owner signature on the
- *   bundle and snapshot. A bundle served by a third party (pull recovery)
- *   needs the `fromSigningKey` binding to verify the roster's signing keys
- *   — still [his call], S5 — so S1 verifies only against the snapshot's
- *   owner entry, whose signing key the owner fills in with their own.
+ *   bundle and snapshot. A peer-served bundle (S3 pull recovery) is
+ *   accepted only for a group this device already knows, verified
+ *   against the LOCAL record's owner signing key — never the snapshot's
+ *   claim — so a forged roster cannot substitute its own owner key.
+ *   First contact with a group still requires the owner as sender;
+ *   the `fromSigningKey` binding (S5) is what would lift that.
  * - Invitee roster entries carry an empty Ed25519 signing key until that
  *   binding exists. S1 never verifies a signature against a member key.
  * - Sent means the DM send call succeeded, not a relay OK: main has no
@@ -87,7 +102,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class GroupKeyManager private constructor(
     private val appContext: Context
-) : GroupBundleConsumer, GroupRemovalNoticeConsumer {
+) : GroupBundleConsumer, GroupRemovalNoticeConsumer, GroupPullRequestConsumer {
 
     companion object {
         private const val TAG = "GroupKey"
@@ -147,13 +162,77 @@ class GroupKeyManager private constructor(
      */
     var onFirstBundleConsumed: ((GroupRecord) -> Unit)? = null
 
+    /**
+     * Sends one group DM (pull request or bundle response) directly to a
+     * roster member's Nostr pubkey, bypassing the mutual-favorite gate
+     * of the ordinary DM path — group members are not necessarily each
+     * other's contacts, and pull recovery must reach them anyway.
+     * Roster authorization happens in this manager before anything is
+     * sent or accepted; the transport only gift-wraps. Set by the
+     * process-owned Nostr layer so pull works headless (app start,
+     * newer-version signal) without a ViewModel. Null until wired:
+     * pull sends fall back to [dmSender] (mesh/router), which reaches
+     * contacts and nearby peers only.
+     */
+    fun interface GroupDmSender {
+        fun send(content: String, recipientNostrPubkeyHex: String, recipientNoiseKeyHex: String): Boolean
+    }
+
+    var groupDmSender: GroupDmSender? = null
+
+    /**
+     * Fired when a consumed bundle advances the group's key version or
+     * roster revision. The Nostr layer re-opens the group's broadcast
+     * subscription so the 48h relay lookback re-delivers messages that
+     * were dropped under the newer key version (S3 decision: drop +
+     * re-fetch, no undecrypted queue). Null until wired.
+     */
+    var onBundleAdvanced: ((String) -> Unit)? = null
+
     private val dataManager = DataManager(appContext)
     private val identityStore = SecureIdentityStateManager(appContext)
     private val encryptionService = EncryptionService(appContext)
     private val gson = Gson()
 
-    @Suppress("unused")
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    // MARK: - Pull recovery state (S3)
+    //
+    // Persisted per group so an app restart cannot spam pull chains:
+    // when the last bundle sync landed, when the last chain started,
+    // and when a newer key version was last seen. Metadata only.
+
+    private data class GroupPullState(
+        val lastSyncMs: Long = 0L,
+        val lastChainStartMs: Long = 0L,
+        val newerVersionSeenMs: Long = 0L,
+        val pendingKeyVersion: Int = 0
+    )
+
+    private val pullStateLock = Any()
+    private val pullChainsInFlight = mutableSetOf<String>()
+    private val pullResponseLimiter = GroupPullRateLimiter()
+
+    private fun loadPullStates(): MutableMap<String, GroupPullState> {
+        val json = dataManager.loadGroupPullState() ?: return mutableMapOf()
+        return try {
+            val type = object : com.google.gson.reflect.TypeToken<Map<String, GroupPullState>>() {}.type
+            (gson.fromJson<Map<String, GroupPullState>>(json, type) ?: emptyMap()).toMutableMap()
+        } catch (_: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    private fun pullState(groupId: String): GroupPullState =
+        synchronized(pullStateLock) { loadPullStates()[groupId] ?: GroupPullState() }
+
+    private fun updatePullState(groupId: String, update: (GroupPullState) -> GroupPullState) {
+        synchronized(pullStateLock) {
+            val states = loadPullStates()
+            states[groupId] = update(states[groupId] ?: GroupPullState())
+            dataManager.saveGroupPullState(gson.toJson(states))
+        }
+    }
 
     private val _groupRecords = MutableStateFlow<Map<String, GroupRecord>>(emptyMap())
     val groupRecordsFlow: StateFlow<Map<String, GroupRecord>> = _groupRecords.asStateFlow()
@@ -801,8 +880,30 @@ class GroupKeyManager private constructor(
         return record
     }
 
+    /**
+     * The last owner-signed join payload (bundle + snapshot JSON) held
+     * for a group, in the encrypted identity store — it contains key
+     * material. A non-owner responder relays these bytes verbatim: the
+     * bundle is owner-signed, so a member can serve it but never mint
+     * or alter a version (plan §1.5). Null when this device has not
+     * stored one (e.g. joined before S3) — then it cannot serve pulls
+     * until the next bundle push lands.
+     */
+    private fun storedJoinPayloadJson(groupId: String): String? =
+        identityStore.getSecureValue("group_bundle_payload_$groupId")
+
+    private fun storeJoinPayloadJson(groupId: String, payloadJson: String) {
+        identityStore.storeSecureValue("group_bundle_payload_$groupId", payloadJson)
+    }
+
     /** Push the signed bundle + snapshot to every non-owner member by DM. */
     private fun pushBundleToMembers(record: GroupRecord, bundle: GroupKeyBundle, snapshot: GroupControlEvent) {
+        // Keep our own copy: the owner serves pull requests from the
+        // same stored payload members relay.
+        storeJoinPayloadJson(
+            record.groupId,
+            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
+        )
         val sender = dmSender
         if (sender == null) {
             Log.w(TAG, "pushBundle: no DmSender attached; bundle not pushed to ${record.members.size - 1} members")
@@ -1268,26 +1369,65 @@ class GroupKeyManager private constructor(
             Log.w(TAG, "consumeBundle: snapshot has no owner entry with a signing key")
             return true
         }
-        // The authenticated DM sender must be the snapshot's owner.
-        val senderMatchesOwner = when {
+        // Sender authorization. Two paths, both fail closed:
+        // 1. Owner push: the authenticated DM sender IS the snapshot's
+        //    owner. This is the only path for a group we have never
+        //    seen — first contact needs the owner as trust anchor.
+        // 2. Peer-served (S3 pull recovery): the sender is an ACTIVE
+        //    member relaying owner-signed bytes. Accepted only for a
+        //    group we already hold, and only when the snapshot's owner
+        //    identity AND signing key match our LOCAL record — the
+        //    signatures below then verify against the local key, so a
+        //    forged roster cannot substitute its own owner.
+        val existingRecord = getRecord(record.groupId)
+        fun senderIs(member: GroupMember): Boolean = when {
             senderNostrPubkeyHex != null ->
-                ownerEntry.nostrPubkeyHex.equals(senderNostrPubkeyHex, ignoreCase = true)
+                member.nostrPubkeyHex.equals(senderNostrPubkeyHex, ignoreCase = true)
             senderPeerID != null ->
-                ContactIdentityResolver.peerIdForNoiseKeyHex(ownerEntry.noiseKeyHex)
+                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
                     ?.equals(senderPeerID.lowercase()) == true
             else -> false
         }
-        if (!senderMatchesOwner) {
-            Log.w(TAG, "consumeBundle: DM sender is not the snapshot owner")
-            return true
+        val senderIsOwner = senderIs(ownerEntry)
+        val verifyKeyHex: String = if (senderIsOwner) {
+            if (existingRecord != null &&
+                !existingRecord.ownerNoiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true)
+            ) {
+                Log.w(TAG, "consumeBundle: snapshot owner differs from local record owner")
+                return true
+            }
+            ownerEntry.ed25519SigningKeyHex
+        } else {
+            val local = existingRecord ?: run {
+                Log.w(TAG, "consumeBundle: peer-served bundle for unknown group; owner push required")
+                return true
+            }
+            val localOwner = local.ownerEntry()
+            if (localOwner == null || localOwner.ed25519SigningKeyHex.isBlank() ||
+                !local.ownerNoiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true) ||
+                !localOwner.ed25519SigningKeyHex.equals(ownerEntry.ed25519SigningKeyHex, ignoreCase = true)
+            ) {
+                Log.w(TAG, "consumeBundle: peer-served snapshot owner does not match local record")
+                return true
+            }
+            val senderLocal = local.members.firstOrNull { senderIs(it) }
+            val senderSnapshot = record.members.firstOrNull { senderIs(it) }
+            if (senderLocal?.status != GroupMemberStatus.ACTIVE ||
+                senderSnapshot?.status != GroupMemberStatus.ACTIVE
+            ) {
+                Log.w(TAG, "consumeBundle: peer sender is not an active member")
+                return true
+            }
+            Log.d(TAG, "consumeBundle: peer-served bundle from active member ${senderLocal.noiseKeyHex.take(8)}…")
+            localOwner.ed25519SigningKeyHex
         }
         val verifier: (ByteArray, ByteArray, ByteArray) -> Boolean =
             { signature, data, key -> encryptionService.verifyEd25519Signature(signature, data, key) }
-        if (!bundle.verifySignature(ownerEntry.ed25519SigningKeyHex, verifier)) {
+        if (!bundle.verifySignature(verifyKeyHex, verifier)) {
             Log.w(TAG, "consumeBundle: bundle signature invalid")
             return true
         }
-        if (!snapshotEvent.verifySignature(ownerEntry.ed25519SigningKeyHex, verifier)) {
+        if (!snapshotEvent.verifySignature(verifyKeyHex, verifier)) {
             Log.w(TAG, "consumeBundle: snapshot signature invalid")
             return true
         }
@@ -1311,14 +1451,48 @@ class GroupKeyManager private constructor(
             return true
         }
         // Only accept a snapshot at least as new as the one we hold.
-        val existing = getRecord(record.groupId)
+        val existing = existingRecord
         if (existing != null && record.rosterRevision < existing.rosterRevision) {
             Log.w(TAG, "consumeBundle: stale snapshot revision ${record.rosterRevision}")
             return true
         }
+        val previousVersion = retainedKeyVersions(record.groupId).maxOrNull() ?: 0
+        val previousRevision = existing?.rosterRevision ?: 0L
         storeKeyVersion(record.groupId, bundle.keyVersion, keyBytes, bundle.rosterRevision)
         saveRecord(record)
+        // Keep the owner-signed bytes so this device can relay them to
+        // a stale member's pull request (S3). Only ever store a payload
+        // at least as new as the one held.
+        val storedPayload = storedJoinPayloadJson(record.groupId)
+            ?.let { GroupChat.decodeJoinPayload(it) }
+        if (storedPayload == null ||
+            bundle.keyVersion > storedPayload.bundle.keyVersion ||
+            (bundle.keyVersion == storedPayload.bundle.keyVersion &&
+                bundle.rosterRevision >= storedPayload.bundle.rosterRevision)
+        ) {
+            storeJoinPayloadJson(record.groupId, GroupChat.encodeJoinPayload(payload))
+        }
         Log.d(TAG, "consumeBundle: stored ${record.groupId.take(16)}… v${bundle.keyVersion} rev ${record.rosterRevision}")
+        // Pull bookkeeping: a landed bundle is a successful sync. When
+        // it advances version or revision, the Nostr layer re-opens the
+        // broadcast subscription so the relay lookback re-delivers
+        // messages dropped under the newer key (drop + re-fetch).
+        val advanced = bundle.keyVersion > previousVersion ||
+            record.rosterRevision > previousRevision
+        updatePullState(record.groupId) { state ->
+            state.copy(
+                lastSyncMs = System.currentTimeMillis(),
+                pendingKeyVersion = if (bundle.keyVersion >= state.pendingKeyVersion) 0
+                else state.pendingKeyVersion
+            )
+        }
+        if (advanced && existing != null) {
+            try {
+                onBundleAdvanced?.invoke(record.groupId)
+            } catch (e: Exception) {
+                Log.w(TAG, "consumeBundle: bundle-advanced callback failed: ${e.message}")
+            }
+        }
         if (existing == null) {
             // First time this device has seen this group: the UI layer
             // posts the WeChat-style join system message. A failure to
@@ -1412,6 +1586,308 @@ class GroupKeyManager private constructor(
         return true
     }
 
+    // MARK: - Pull recovery (S3, user decisions 2026-12-15)
+    //
+    // Push is primary; pull is recovery. A member who missed a bundle
+    // push requests the current bundle + snapshot by DM, trying the
+    // owner first, then members in roster seq order, with a per-attempt
+    // timeout ("online" cannot be known in advance). The responder
+    // answers only an ACTIVE roster member, with the full current
+    // bundle + snapshot — owner-signed bytes, relayed verbatim by a
+    // non-owner. Removed/left/non-members get nothing. The bundle
+    // carries the current key only: no pre-join or expired keys.
+
+    /**
+     * A pull-request DM is consumed whenever it carries the pull
+     * prefix, valid or not. Authorization is fail-closed against the
+     * local roster (see [authorizeGroupPull]); the sender is
+     * authenticated by the DM channel (gift-wrap seal pubkey, or the
+     * Noise-session peer ID over mesh).
+     */
+    override fun tryConsumePullRequest(
+        senderPeerID: String?,
+        senderNostrPubkeyHex: String?,
+        content: String
+    ): Boolean {
+        if (!content.startsWith(GROUP_PULL_DM_PREFIX)) return false
+        Log.d(
+            TAG,
+            "consumePullRequest: received pull request DM (${content.length} chars) via " +
+                if (senderNostrPubkeyHex != null) "nostr" else "mesh"
+        )
+        val request = try {
+            val encoded = content.removePrefix(GROUP_PULL_DM_PREFIX)
+            val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)
+            GroupPullCodec.decode(String(bytes, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        } ?: run {
+            Log.w(TAG, "consumePullRequest: malformed pull request")
+            return true
+        }
+        val record = getRecord(request.groupId) ?: run {
+            Log.d(TAG, "consumePullRequest: unknown group ${request.groupId.take(16)}…; denied")
+            return true
+        }
+        // Resolve the authenticated sender to a roster Nostr pubkey.
+        // Over Nostr it is the seal pubkey directly; over mesh the peer
+        // ID maps back to the roster entry that derives it.
+        val requesterPubkey = senderNostrPubkeyHex?.lowercase() ?: senderPeerID?.let { peerId ->
+            record.members.firstOrNull { member ->
+                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+                    ?.equals(peerId.lowercase()) == true
+            }?.nostrPubkeyHex
+        }
+        val ourVersion = retainedKeyVersions(request.groupId).maxOrNull() ?: 0
+        when (val decision = authorizeGroupPull(record, requesterPubkey, request, ourVersion)) {
+            is GroupPullDecision.Serve -> servePullRequest(record, decision.requester, request)
+            is GroupPullDecision.DenyNotActiveMember ->
+                Log.d(TAG, "consumePullRequest: denied for ${request.groupId.take(16)}…: ${decision.reason}")
+            is GroupPullDecision.DenyAlreadyCurrent ->
+                Log.d(TAG, "consumePullRequest: requester already current at v$ourVersion; nothing sent")
+            is GroupPullDecision.ResponderBehind -> {
+                Log.d(
+                    TAG,
+                    "consumePullRequest: requester knows v${request.knownKeyVersion}, " +
+                        "we hold v$ourVersion; healing ourselves instead"
+                )
+                noteNewerKeyVersion(request.groupId, request.knownKeyVersion)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Answer an authorized pull request with the full current bundle +
+     * snapshot by DM. The owner signs fresh bytes at the current state
+     * (same construction as the nickname re-push); a non-owner relays
+     * the stored owner-signed payload verbatim — it cannot mint a
+     * version, and a stale stored payload is still owner-signed truth
+     * the requester can verify and compare. Rate-limited per
+     * requester + group. Never logs key material.
+     */
+    private fun servePullRequest(record: GroupRecord, requester: GroupMember, request: GroupPullRequest) {
+        val now = System.currentTimeMillis()
+        val limiterKey = "${record.groupId}|${requester.noiseKeyHex.lowercase()}"
+        if (!pullResponseLimiter.allow(limiterKey, now)) {
+            Log.d(TAG, "servePull: rate-limited response to ${requester.noiseKeyHex.take(8)}…")
+            return
+        }
+        val payloadJson: String = if (isOwner(record)) {
+            val ownNoise = ownNoiseKeyHex() ?: return
+            val currentVersion = retainedKeyVersions(record.groupId).maxOrNull() ?: return
+            val keyBytes = keyBytes(record.groupId, currentVersion) ?: return
+            val rosterHash = GroupChat.computeRosterHash(record, 1, currentVersion) ?: return
+            val bundle = GroupKeyBundle(
+                groupId = record.groupId,
+                keyVersion = currentVersion,
+                keyHex = keyBytes.hexEncodedString().lowercase(),
+                rosterRevision = record.rosterRevision,
+                rosterHash = rosterHash,
+                ownerEpoch = 1,
+                ownerIdentity = ownNoise,
+                previousKeyVersion = (currentVersion - 1).coerceAtLeast(0),
+                protocolVersion = GROUP_PROTOCOL_VERSION
+            ).withSignature { data -> encryptionService.signData(data) } ?: run {
+                Log.w(TAG, "servePull: bundle signing failed")
+                return
+            }
+            val snapshot = GroupControlEvent(
+                action = GroupControlEvent.ACTION_SNAPSHOT,
+                groupId = record.groupId,
+                ownerEpoch = 1,
+                ownerIdentity = ownNoise,
+                rosterRevision = record.rosterRevision,
+                controlSequence = record.controlSequence,
+                previousRosterHash = "",
+                resultingRosterHash = rosterHash,
+                currentKeyVersion = currentVersion,
+                protocolVersion = GROUP_PROTOCOL_VERSION,
+                deltaJson = GroupChat.encodeRecord(record)
+            ).withSignature { data -> encryptionService.signData(data) } ?: run {
+                Log.w(TAG, "servePull: snapshot signing failed")
+                return
+            }
+            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
+                .also { storeJoinPayloadJson(record.groupId, it) }
+        } else {
+            storedJoinPayloadJson(record.groupId) ?: run {
+                Log.d(
+                    TAG,
+                    "servePull: no stored owner-signed payload for ${record.groupId.take(16)}…; " +
+                        "cannot relay (joined before S3 or never received a bundle)"
+                )
+                return
+            }
+        }
+        val content = GROUP_BUNDLE_DM_PREFIX +
+            Base64.encodeToString(payloadJson.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
+        val sent = sendGroupDm(content, requester)
+        Log.d(
+            TAG,
+            "servePull: ${record.groupId.take(16)}… bundle response to " +
+                "${requester.noiseKeyHex.take(8)}… (asked from v${request.knownKeyVersion}) " +
+                if (sent) "accepted" else "dropped (no route)"
+        )
+    }
+
+    /**
+     * Send one group DM to a roster member. Prefers the direct
+     * gift-wrap sender (reaches non-contacts); falls back to the
+     * router DM sender (mesh / contacts). False when neither is wired
+     * or the send was dropped.
+     */
+    private fun sendGroupDm(content: String, recipient: GroupMember): Boolean {
+        groupDmSender?.let { sender ->
+            return try {
+                sender.send(content, recipient.nostrPubkeyHex, recipient.noiseKeyHex)
+            } catch (e: Exception) {
+                Log.w(TAG, "sendGroupDm: direct send threw: ${e.message}")
+                false
+            }
+        }
+        val sender = dmSender ?: return false
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(recipient.noiseKeyHex)
+            ?: return false
+        return try {
+            sender.send(
+                content,
+                peerId,
+                contactNickname(recipient.noiseKeyHex) ?: recipient.nickname,
+                UUID.randomUUID().toString()
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "sendGroupDm: router send threw: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * A group message or control event arrived under a key version we
+     * do not hold: proof we missed a rotation. The message itself is
+     * dropped (decision: drop + relay re-fetch after healing, no
+     * undecrypted queue); this records the sighting and starts a pull
+     * chain, subject to the chain cooldown.
+     */
+    fun noteNewerKeyVersion(groupId: String, seenKeyVersion: Int) {
+        val record = getRecord(groupId) ?: return
+        if (isOwner(record)) return
+        val now = System.currentTimeMillis()
+        updatePullState(groupId) { state ->
+            state.copy(
+                newerVersionSeenMs = now,
+                pendingKeyVersion = maxOf(state.pendingKeyVersion, seenKeyVersion)
+            )
+        }
+        if (shouldPullOnNewerVersion(pullState(groupId).lastChainStartMs, now)) {
+            startPullChain(groupId, "newer key v$seenKeyVersion seen")
+        } else {
+            Log.d(TAG, "pull: newer v$seenKeyVersion for ${groupId.take(16)}…; chain cooldown, not pulling yet")
+        }
+    }
+
+    /**
+     * Group-open heal check. Pulls only when a newer version was seen
+     * since the last sync or that sync is older than the stale
+     * threshold — never unconditionally on open.
+     */
+    fun maybeHealOnOpen(groupId: String) {
+        val record = getRecord(groupId) ?: return
+        if (isOwner(record)) return
+        val state = pullState(groupId)
+        if (shouldPullOnOpenOrStart(
+                state.lastSyncMs, state.newerVersionSeenMs,
+                state.lastChainStartMs, System.currentTimeMillis()
+            )
+        ) {
+            startPullChain(groupId, "group open, sync stale or newer version pending")
+        }
+    }
+
+    /** App-start heal check for every group this device belongs to. */
+    fun healAllOnAppStart() {
+        for (groupId in _groupRecords.value.keys) {
+            runCatching { maybeHealOnOpen(groupId) }
+        }
+    }
+
+    /**
+     * One pull chain: ask responders in order (owner, then roster seq)
+     * until a bundle lands that advances our key version or roster
+     * revision, or every responder times out. One chain per group at a
+     * time; chain starts are persisted for the cooldown. A responder
+     * whose send drops immediately (no route) is skipped without
+     * waiting out the timeout.
+     */
+    private fun startPullChain(groupId: String, reason: String) {
+        synchronized(pullStateLock) {
+            if (!pullChainsInFlight.add(groupId)) {
+                Log.d(TAG, "pull: chain already in flight for ${groupId.take(16)}…")
+                return
+            }
+        }
+        scope.launch {
+            try {
+                val record = getRecord(groupId) ?: return@launch
+                val startVersion = retainedKeyVersions(groupId).maxOrNull() ?: 0
+                val startRevision = record.rosterRevision
+                updatePullState(groupId) { it.copy(lastChainStartMs = System.currentTimeMillis()) }
+                val responders = groupPullResponderOrder(record, ownNoiseKeyHex())
+                Log.d(
+                    TAG,
+                    "pull: chain for ${groupId.take(16)}… ($reason), " +
+                        "holding v$startVersion rev $startRevision, ${responders.size} responders"
+                )
+                for (responder in responders) {
+                    if (hasAdvanced(groupId, startVersion, startRevision)) break
+                    val request = GroupPullRequest(
+                        groupId = groupId,
+                        knownKeyVersion = retainedKeyVersions(groupId).maxOrNull() ?: 0,
+                        knownRosterRevision = getRecord(groupId)?.rosterRevision ?: startRevision,
+                        requestedAtMs = System.currentTimeMillis()
+                    )
+                    val content = GROUP_PULL_DM_PREFIX + Base64.encodeToString(
+                        GroupPullCodec.encode(request).toByteArray(Charsets.UTF_8),
+                        Base64.URL_SAFE or Base64.NO_WRAP
+                    )
+                    val sent = sendGroupDm(content, responder)
+                    Log.d(
+                        TAG,
+                        "pull: asked ${responder.noiseKeyHex.take(8)}… " +
+                            if (sent) "(waiting)" else "(send dropped, next responder)"
+                    )
+                    if (!sent) continue
+                    val deadline = System.currentTimeMillis() + GROUP_PULL_ATTEMPT_TIMEOUT_MS
+                    while (System.currentTimeMillis() < deadline) {
+                        if (hasAdvanced(groupId, startVersion, startRevision)) break
+                        delay(2_000L)
+                    }
+                }
+                if (hasAdvanced(groupId, startVersion, startRevision)) {
+                    Log.d(TAG, "pull: healed ${groupId.take(16)}… to v${retainedKeyVersions(groupId).maxOrNull()}")
+                } else {
+                    Log.d(
+                        TAG,
+                        "pull: chain for ${groupId.take(16)}… ended without a bundle " +
+                            "(all responders offline, on an old build, or unreachable); " +
+                            "next chain after ${GROUP_PULL_CHAIN_COOLDOWN_MS / 60_000} min cooldown"
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "pull: chain for ${groupId.take(16)}… failed: ${e.message}")
+            } finally {
+                synchronized(pullStateLock) { pullChainsInFlight.remove(groupId) }
+            }
+        }
+    }
+
+    /** True when a bundle landed since the chain started. */
+    private fun hasAdvanced(groupId: String, startVersion: Int, startRevision: Long): Boolean {
+        val version = retainedKeyVersions(groupId).maxOrNull() ?: 0
+        val revision = getRecord(groupId)?.rosterRevision ?: startRevision
+        return version > startVersion || revision > startRevision
+    }
+
     /**
      * Delete a group locally — record, stored key material, transcript,
      * and queued outbox entries — as the removed member does on receipt of
@@ -1426,6 +1902,13 @@ class GroupKeyManager private constructor(
         }
         synchronized(keysLock) {
             identityStore.removeSecureValue(keyStoreKey(groupId))
+            identityStore.removeSecureValue("group_bundle_payload_$groupId")
+        }
+        synchronized(pullStateLock) {
+            val states = loadPullStates()
+            if (states.remove(groupId) != null) {
+                dataManager.saveGroupPullState(gson.toJson(states))
+            }
         }
         try {
             com.bitchat.android.services.AppStateStore.deletePrivateConversation(groupId)

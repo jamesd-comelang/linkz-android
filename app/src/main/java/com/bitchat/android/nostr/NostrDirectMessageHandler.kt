@@ -34,6 +34,7 @@ class NostrDirectMessageHandler(
     private val dataManager: com.bitchat.android.ui.DataManager,
     private val groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null,
     private val groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null,
+    private val groupPullRequestConsumer: com.bitchat.android.model.GroupPullRequestConsumer? = null,
     private val seenStoreProvider: () -> SeenMessageStore = {
         SeenMessageStore.getInstance(application)
     }
@@ -375,6 +376,13 @@ class NostrDirectMessageHandler(
                 // Group removal notices are consumed here too, never
                 // rendered as chat messages.
                 if (groupRemovalNoticeConsumer?.tryConsumeRemovalNotice(null, senderPubkey, pm.content) == true) {
+                    return
+                }
+
+                // Group pull requests (S3) are consumed here too. The
+                // key manager authorizes against the roster; a denied
+                // request still never reaches the transcript.
+                if (groupPullRequestConsumer?.tryConsumePullRequest(null, senderPubkey, pm.content) == true) {
                     return
                 }
 

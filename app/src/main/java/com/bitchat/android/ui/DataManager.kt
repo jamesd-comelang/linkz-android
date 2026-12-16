@@ -605,6 +605,18 @@ class DataManager(private val context: Context) {
         prefs.edit().putString("group_own_sequences", encodeLongMap(sequences)).apply()
     }
 
+    /**
+     * Pull-recovery bookkeeping JSON (S3): per-group last bundle sync,
+     * last pull-chain start, newer-version sighting. Metadata only, no
+     * key material. GroupKeyManager owns the schema; malformed JSON
+     * decodes to empty state there, never a crash.
+     */
+    fun loadGroupPullState(): String? = prefs.getString("group_pull_state", null)
+
+    fun saveGroupPullState(json: String) {
+        prefs.edit().putString("group_pull_state", json).apply()
+    }
+
     // MARK: - Owner-rendered group icon (2026-12-15)
     //
     // One stored icon per group: the JPEG in a file (like peer photos),

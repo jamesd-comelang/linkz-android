@@ -55,6 +55,7 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
      * not) never reaches the DM transcript and never gets a delivery ack.
      */
     var groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null
+    var groupPullRequestConsumer: com.bitchat.android.model.GroupPullRequestConsumer? = null
 
     // Reference to PacketProcessor for recursive packet handling
     var packetProcessor: PacketProcessor? = null
@@ -166,6 +167,12 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
                         // rendered as chat messages, and no delivery ack is
                         // sent for them.
                         if (groupRemovalNoticeConsumer?.tryConsumeRemovalNotice(peerID, null, pmContent) == true) {
+                            return true
+                        }
+
+                        // Group pull requests (S3) over BLE: consumed by
+                        // the key manager, never rendered, no ack.
+                        if (groupPullRequestConsumer?.tryConsumePullRequest(peerID, null, pmContent) == true) {
                             return true
                         }
                         
