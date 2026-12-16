@@ -34,7 +34,7 @@ class LinkzGroupChatInfoTest {
         val owner = member("11".repeat(32), role = GroupRole.OWNER)
         assertEquals(
             "James Ding",
-            groupMemberDisplayName(owner, true, "James Ding", "Remark", "Peer")
+            groupMemberDisplayName(owner, true, "James Ding", "Contact Name", "Peer")
         )
     }
 
@@ -43,16 +43,16 @@ class LinkzGroupChatInfoTest {
         val owner = member("11".repeat(32), role = GroupRole.OWNER)
         assertEquals(
             "11111111",
-            groupMemberDisplayName(owner, true, "", "Remark", "Peer")
+            groupMemberDisplayName(owner, true, "", "Contact Name", "Peer")
         )
     }
 
     @Test
-    fun memberNamePrefersFavoriteOverPeerNickname() {
+    fun memberNamePrefersContactNicknameOverPeerNickname() {
         val other = member("22".repeat(32))
         assertEquals(
-            "Remark",
-            groupMemberDisplayName(other, false, "James Ding", "Remark", "Peer")
+            "Contact Name",
+            groupMemberDisplayName(other, false, "James Ding", "Contact Name", "Peer")
         )
     }
 
@@ -80,8 +80,8 @@ class LinkzGroupChatInfoTest {
         )
         // Local knowledge still wins over the synced name.
         assertEquals(
-            "Remark",
-            groupMemberDisplayName(other, false, "Me", "Remark", null)
+            "Contact Name",
+            groupMemberDisplayName(other, false, "Me", "Contact Name", null)
         )
         assertEquals(
             "Peer",
@@ -103,17 +103,17 @@ class LinkzGroupChatInfoTest {
     }
 
     @Test
-    fun aliasBeatsNicknameButNotContactRemark() {
-        // WeChat precedence: your remark for the person, then their
-        // group alias, then their nickname.
+    fun aliasBeatsContactNickname() {
+        // The 4th argument is the contact's ordinary nickname (there
+        // is no contact-remark field), so the group alias outranks it.
         val other = member("22".repeat(32), nickname = "Roster Name")
         assertEquals(
             "Ace",
             groupMemberDisplayName(other, false, "Me", null, "Peer", alias = "Ace")
         )
         assertEquals(
-            "Remark",
-            groupMemberDisplayName(other, false, "Me", "Remark", "Peer", alias = "Ace")
+            "Ace",
+            groupMemberDisplayName(other, false, "Me", "Contact Name", "Peer", alias = "Ace")
         )
         // Blank alias counts as unset.
         assertEquals(

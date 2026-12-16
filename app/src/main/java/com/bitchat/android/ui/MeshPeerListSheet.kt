@@ -1809,8 +1809,9 @@ fun PrivateChatContent(
     } else {
         null
     }
-    // Sender label overrides by Nostr pubkey: contact remark wins
-    // over the member's group alias, WeChat precedence.
+    // Sender label overrides by Nostr pubkey: the member's group
+    // alias wins over their contact nickname (no contact-remark
+    // field exists to outrank the alias).
     val senderNameOverrides = remember(peerID, isGroup, groupRecords, groupAliases) {
         if (!isGroup) {
             emptyMap()
@@ -1824,7 +1825,7 @@ fun PrivateChatContent(
                         !member.noiseKeyHex.equals(ownNoise, ignoreCase = true)
                 }
                 .mapNotNull { member ->
-                    val favoriteName = runCatching {
+                    val contactNickname = runCatching {
                         FavoritesPersistenceService.shared
                             .getFavoriteStatus(member.noiseKeyHex)
                             ?.peerNickname
@@ -1835,7 +1836,7 @@ fun PrivateChatContent(
                     }.getOrNull()
                     val alias = aliases[member.noiseKeyHex.lowercase()]
                         ?.alias?.takeIf { it.isNotBlank() }
-                    val name = favoriteName ?: alias ?: return@mapNotNull null
+                    val name = alias ?: contactNickname ?: return@mapNotNull null
                     member.nostrPubkeyHex.lowercase() to name
                 }
                 .toMap()

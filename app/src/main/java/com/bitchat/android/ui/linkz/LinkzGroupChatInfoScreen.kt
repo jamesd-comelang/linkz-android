@@ -68,20 +68,20 @@ import com.bitchat.android.ui.ChatViewModel
 import com.bitchat.android.ui.theme.LinkzColors
 
 /**
- * Display name for a roster entry, WeChat precedence: your contact
- * remark for the person, then their per-group alias （群昵称）, then
- * nickname (live/cached peer nickname, then the nickname carried in
- * the roster — synced by the owner, so members who are not your
- * contacts still show a name), then the first 8 hex chars of the
- * Noise key. The favorite and peer names arrive already filtered
- * (blank and "Unknown" dropped) by the caller. Self shows own alias
- * first, then own nickname.
+ * Display name for a roster entry: their per-group alias （群昵称）
+ * first, then nickname (contact nickname, live/cached peer nickname,
+ * then the nickname carried in the roster — synced by the owner, so
+ * members who are not your contacts still show a name), then the
+ * first 8 hex chars of the Noise key. There is no contact-remark
+ * field, so nothing outranks the alias. The contact and peer names
+ * arrive already filtered (blank and "Unknown" dropped) by the
+ * caller. Self shows own alias first, then own nickname.
  */
 internal fun groupMemberDisplayName(
     member: GroupMember,
     isOwner: Boolean,
     ownNickname: String,
-    favoriteName: String?,
+    contactNickname: String?,
     peerNickname: String?,
     alias: String? = null,
     isSelf: Boolean = false
@@ -99,7 +99,7 @@ internal fun groupMemberDisplayName(
     }
     val rosterNickname = member.nickname?.trim()
         ?.takeIf { it.isNotEmpty() && !it.equals("Unknown", ignoreCase = true) }
-    return favoriteName ?: cleanAlias ?: peerNickname ?: rosterNickname
+    return cleanAlias ?: contactNickname ?: peerNickname ?: rosterNickname
         ?: member.noiseKeyHex.take(8)
 }
 
@@ -178,7 +178,7 @@ fun LinkzGroupChatInfoScreen(
     // member for the strip and the remove confirm.
     fun displayNameFor(member: GroupMember): String {
         val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
-        val favoriteName = runCatching {
+        val contactNickname = runCatching {
             FavoritesPersistenceService.shared
                 .getFavoriteStatus(member.noiseKeyHex)
                 ?.peerNickname
@@ -191,7 +191,7 @@ fun LinkzGroupChatInfoScreen(
             member = member,
             isOwner = isOwner,
             ownNickname = ownNickname,
-            favoriteName = favoriteName,
+            contactNickname = contactNickname,
             peerNickname = peerId?.let { peerNicknames[it] },
             alias = groupAliases[groupId.lowercase()]
                 ?.get(member.noiseKeyHex.lowercase())?.alias,
