@@ -29,25 +29,31 @@ class ConversationAliasResolverTest {
     }
 
     @Test
-    fun `explicit alias merge restores global order for interleaved arrivals`() {
+    fun `explicit alias merge restores clamped sent-time order for interleaved arrivals`() {
+        // First arrival carries a far-future peer clock: merge order
+        // clamps it to receipt + 5 minutes (400_000), so it lands after
+        // the 200_000/300_000 messages, not at its raw stated time.
         val firstArrival = BitchatMessage(
             id = "alias-a-first",
             sender = "alice",
-            content = "first arrival through alias A",
-            timestamp = Date(300)
+            content = "first arrival through alias A, clock far ahead",
+            timestamp = Date(10_000_000)
         )
         val secondArrival = BitchatMessage(
             id = "alias-b-first",
             sender = "alice",
             content = "second arrival through alias B",
-            timestamp = Date(100)
+            timestamp = Date(200_000)
         )
         val thirdArrival = BitchatMessage(
             id = "alias-a-second",
             sender = "alice",
             content = "third arrival through alias A",
-            timestamp = Date(200)
+            timestamp = Date(300_000)
         )
+        PrivateMessageArrivalOrder.record(firstArrival.id, receivedAt = 100_000L)
+        PrivateMessageArrivalOrder.record(secondArrival.id, receivedAt = 200_100L)
+        PrivateMessageArrivalOrder.record(thirdArrival.id, receivedAt = 300_100L)
         AppStateStore.addPrivateMessage("target-peer", firstArrival)
         AppStateStore.addPrivateMessage("source-alias", secondArrival)
         AppStateStore.addPrivateMessage("target-peer", thirdArrival)
@@ -65,11 +71,11 @@ class ConversationAliasResolverTest {
         )
 
         assertEquals(
-            listOf(firstArrival, secondArrival, thirdArrival),
+            listOf(secondArrival, thirdArrival, firstArrival),
             state.getPrivateChatsValue()["target-peer"]
         )
         assertEquals(
-            listOf(firstArrival, secondArrival, thirdArrival),
+            listOf(secondArrival, thirdArrival, firstArrival),
             AppStateStore.privateMessages.value["target-peer"]
         )
     }
