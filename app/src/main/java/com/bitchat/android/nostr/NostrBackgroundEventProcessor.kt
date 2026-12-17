@@ -83,7 +83,7 @@ internal class NostrBackgroundEventProcessor(
         onGroupIcon = { groupId, payload ->
             groupIconManager.acceptIcon(groupId, payload)
         },
-        onOwnerControlApplied = { groupId, action, text, controlSequence ->
+        onOwnerControlApplied = { groupId, action, text, controlSequence, eventCreatedAtMs ->
             // WeChat-style system message for an applied owner
             // rename/notice. Notice notifies (WeChat @所有人 on
             // posting); rename is quiet. Deterministic ID dedups
@@ -104,7 +104,8 @@ internal class NostrBackgroundEventProcessor(
                             groupNoticeSystemText(text)
                         } else {
                             groupRenameSystemText(ownerName, text)
-                        }
+                        },
+                        timestamp = java.util.Date(eventCreatedAtMs)
                     ),
                     suppressUnread = !isNotice,
                     origin = PrivateMessageOrigin.NOSTR

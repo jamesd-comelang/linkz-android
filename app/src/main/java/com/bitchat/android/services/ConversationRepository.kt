@@ -678,7 +678,7 @@ internal class ConversationDatabase(
         return loadMessages(
             selection = null,
             selectionArgs = null,
-            orderBy = "arrival_sequence ASC",
+            orderBy = SENT_ORDER_BY,
             displayNameConversationID = null
         )
     }
@@ -690,15 +690,28 @@ internal class ConversationDatabase(
      */
     fun loadInitialSnapshot(): PersistedConversationSnapshot {
         return loadMessages(
+            // Latest row per conversation in transcript (sent) order,
+            // so a backfilled old message never becomes the Chats
+            // preview. NOT EXISTS rather than a window function:
+            // minSdk SQLite versions do not all support those.
             selection = """
-                arrival_sequence IN (
-                    SELECT MAX(arrival_sequence)
-                    FROM private_messages
-                    GROUP BY conversation_id
+                NOT EXISTS (
+                    SELECT 1
+                    FROM private_messages AS newer
+                    WHERE newer.conversation_id =
+                            private_messages.conversation_id
+                        AND (
+                            $SENT_ORDER_TIME_NEWER > $SENT_ORDER_TIME_OUTER
+                            OR (
+                                $SENT_ORDER_TIME_NEWER = $SENT_ORDER_TIME_OUTER
+                                AND newer.arrival_sequence >
+                                    private_messages.arrival_sequence
+                            )
+                        )
                 )
             """.trimIndent(),
             selectionArgs = null,
-            orderBy = "arrival_sequence ASC",
+            orderBy = SENT_ORDER_BY,
             displayNameConversationID = null
         )
     }
@@ -708,7 +721,7 @@ internal class ConversationDatabase(
         return loadMessages(
             selection = "conversation_id = ? COLLATE NOCASE",
             selectionArgs = arrayOf(resolved),
-            orderBy = "arrival_sequence ASC",
+            orderBy = SENT_ORDER_BY,
             displayNameConversationID = resolved
         )
     }
@@ -746,7 +759,11 @@ internal class ConversationDatabase(
         return PersistedConversationSnapshot(
             chats = chats.mapValues { it.value.toList() },
             readMessageIDs = readIDs,
-            arrivalOrder = arrivalOrder,
+            // Query order is sent order now; arrivalOrder keeps its
+            // meaning (true receipt order) for sequence restoration.
+            arrivalOrder = arrivalOrder.sortedBy {
+                arrivalSequenceByMessageID[it] ?: Long.MAX_VALUE
+            },
             deletedMessageIDs = loadDeletedMessageIDs(),
             displayNames = loadConversationDisplayNames(displayNameConversationID),
             unreadCounts = loadUnreadCounts(),
@@ -983,7 +1000,7 @@ internal class ConversationDatabase(
                     SELECT message_id
                     FROM private_messages
                     WHERE conversation_id = ? COLLATE NOCASE
-                    ORDER BY arrival_sequence DESC
+                    ORDER BY $SENT_ORDER_TIME DESC, arrival_sequence DESC
                     LIMIT 1
                     """.trimIndent(),
                     arrayOf(resolved)
@@ -2035,6 +2052,21 @@ internal class ConversationDatabase(
         val deliveryText: String?,
         val senderNostrPubkey: String?
     )
+
+    // Transcript order in SQL, mirroring PrivateMessageArrivalOrder:
+    // sender time clamped to receipt + 5 minutes (future clock skew),
+    // arrival sequence as tiebreak. Ordering-only; sent_at is stored
+    // and displayed unclamped. Existing scrambled rows re-sort on
+    // load with no migration.
+    private val SENT_ORDER_TIME =
+        "MIN(sent_at, received_at + ${PrivateMessageArrivalOrder.FUTURE_SKEW_ALLOWANCE_MS})"
+    private val SENT_ORDER_TIME_NEWER =
+        "MIN(newer.sent_at, newer.received_at + " +
+            "${PrivateMessageArrivalOrder.FUTURE_SKEW_ALLOWANCE_MS})"
+    private val SENT_ORDER_TIME_OUTER =
+        "MIN(private_messages.sent_at, private_messages.received_at + " +
+            "${PrivateMessageArrivalOrder.FUTURE_SKEW_ALLOWANCE_MS})"
+    private val SENT_ORDER_BY = "$SENT_ORDER_TIME ASC, arrival_sequence ASC"
 
     private val MESSAGE_COLUMNS = arrayOf(
         "arrival_sequence",

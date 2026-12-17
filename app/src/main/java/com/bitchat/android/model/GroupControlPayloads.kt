@@ -155,16 +155,23 @@ fun groupNoticeSystemText(noticeText: String): String =
         "Group notice: $noticeText"
     }
 
-/** The local-only system message for an applied owner control event. */
+/**
+ * The local-only system message for an applied owner control event.
+ * [timestamp] is the control event's own time (the owner's send time),
+ * not apply time: a member who was offline backfills the rename among
+ * the history it belongs to instead of at reconnect time. The owner
+ * posting its own change passes the default, now.
+ */
 fun groupControlSystemMessage(
     groupId: String,
     controlSequence: Long,
-    text: String
+    text: String,
+    timestamp: Date = Date()
 ): BitchatMessage = BitchatMessage(
     id = groupControlSystemMessageId(groupId, controlSequence),
     sender = "system",
     content = text,
-    timestamp = Date(),
+    timestamp = timestamp,
     isRelay = false,
     isPrivate = true,
     senderPeerID = groupId

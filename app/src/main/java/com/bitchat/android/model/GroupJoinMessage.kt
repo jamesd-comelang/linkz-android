@@ -28,7 +28,12 @@ fun creatorJoinMessageText(invitedNames: List<String>): String =
 fun inviteeJoinMessageText(ownerDisplayName: String): String =
     "$ownerDisplayName invited you to the group chat"
 
-/** The local-only system message for [groupId] with [text]. */
+/**
+ * The local-only system message for [groupId] with [text].
+ * Stamped at consume time: no event time is known for a bundle
+ * consume, so after offline backfill this notice can sit after
+ * history that predates the join. Accepted limit.
+ */
 fun groupJoinSystemMessage(groupId: String, text: String): BitchatMessage = BitchatMessage(
     id = groupJoinMessageId(groupId),
     sender = "system",
