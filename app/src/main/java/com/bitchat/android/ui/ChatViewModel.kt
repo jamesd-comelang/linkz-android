@@ -375,9 +375,10 @@ class ChatViewModel(
         _peerProfileNicknames,
         _audioDurations,
         groupKeyManager.groupRecordsFlow,
-        conversationListPreferences.groupRemarks
+        conversationListPreferences.groupRemarks,
+        conversationListPreferences.groupAliases
     ) { values ->
-        // The 9-flow typed combine overload does not resolve here (the
+        // The typed combine overload does not resolve here (the
         // compiler picks the vararg overload), so unpack the values
         // explicitly. Order matches the flows above.
         @Suppress("UNCHECKED_CAST")
@@ -396,6 +397,11 @@ class ChatViewModel(
         val groupRecords = values[7] as Map<String, com.bitchat.android.model.GroupRecord>
         @Suppress("UNCHECKED_CAST")
         val groupRemarks = values[8] as Map<String, String>
+        @Suppress("UNCHECKED_CAST")
+        val groupAliases = values[9] as Map<
+            String,
+            Map<String, com.bitchat.android.services.ConversationListPreferences.GroupAliasEntry>
+            >
         val seenStore = seenMessageStore
         val connectedPeerByIdentity = buildMap {
             liveIdentity.connectedPeerIDs.forEach { peerID ->
@@ -429,7 +435,8 @@ class ChatViewModel(
             },
             persistedUnreadCounts = unreadCounts,
             audioDurations = audioDurations,
-            groupNames = groupNames
+            groupNames = groupNames,
+            groupSenderAliases = buildGroupSenderAliases(groupRecords, groupAliases)
         ).map { summary ->
             val resolution = ContactDirectory.resolve(summary.conversationID)
             val resolvedNostrPubkey = summary.nostrPubkey

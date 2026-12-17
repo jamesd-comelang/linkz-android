@@ -101,4 +101,17 @@ class GroupControlPayloadsTest {
         assertEquals("Group notice: Meet at 9", groupNoticeSystemText("Meet at 9"))
         assertEquals("Group notice cleared", groupNoticeSystemText(""))
     }
+
+    @Test
+    fun `system message carries event time not apply time`() {
+        val message = groupControlSystemMessage(
+            groupId = "group_abc",
+            controlSequence = 3L,
+            text = "Alice changed the group name to \"Hike\"",
+            timestamp = java.util.Date(1_700_000_000_000L)
+        )
+        assertEquals(1_700_000_000_000L, message.timestamp.time)
+        assertEquals("system", message.sender)
+        assertEquals("group_abc", message.senderPeerID)
+    }
 }

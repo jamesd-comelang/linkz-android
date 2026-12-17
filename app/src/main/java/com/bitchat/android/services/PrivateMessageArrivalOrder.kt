@@ -3,11 +3,17 @@ package com.bitchat.android.services
 import com.bitchat.android.model.BitchatMessage
 
 /**
- * Process-local receipt sequence for private messages.
+ * Process-local receipt registry for private messages.
  *
- * Peer-provided timestamps cannot safely order a conversation because clocks can differ. This
- * registry follows the lifetime of [AppStateStore] and lets alias merges reconstruct the order in
- * which messages entered the app, even when they were initially stored under different keys.
+ * Transcripts order by sender timestamp, not arrival: offline backfill
+ * delivers old messages late and in relay-race order, and arrival order
+ * scrambled history (2026-12-16). Peer clocks can differ, so the
+ * ordering time clamps a future sender timestamp to receipt time plus
+ * [FUTURE_SKEW_ALLOWANCE_MS]; arrival sequence breaks ties. The clamp
+ * is ordering-only — the stored/displayed timestamp is never rewritten.
+ * This registry follows the lifetime of [AppStateStore] and lets alias
+ * merges reconstruct that order even when messages were initially
+ * stored under different keys.
  */
 internal object PrivateMessageArrivalOrder {
     private val sequenceByMessageID = mutableMapOf<String, Long>()
@@ -61,14 +67,33 @@ internal object PrivateMessageArrivalOrder {
         receivedAtByMessageID[messageID]
     }
 
-    fun order(messages: List<BitchatMessage>): List<BitchatMessage> {
-        synchronized(this) {
-            if (messages.size < 2 || messages.any { it.id !in sequenceByMessageID }) {
-                return messages
-            }
-            return messages.sortedBy { sequenceByMessageID.getValue(it.id) }
+    /**
+     * Effective ordering time: sender timestamp, clamped so a peer
+     * clock set far ahead cannot pin its messages at the end of the
+     * transcript forever. 5 minutes covers ordinary clock drift and
+     * timezone-free epoch disagreement; anything beyond is treated as
+     * "just now" for ordering. Unknown receipt time (message never
+     * recorded) falls back to the raw sender timestamp.
+     */
+    fun orderingTime(message: BitchatMessage): Long = synchronized(this) {
+        val receivedAt = receivedAtByMessageID[message.id]
+        if (receivedAt == null) {
+            message.timestamp.time
+        } else {
+            minOf(message.timestamp.time, receivedAt + FUTURE_SKEW_ALLOWANCE_MS)
         }
     }
+
+    /** Transcript order: clamped sent time, then arrival sequence, then id. */
+    fun comparator(): Comparator<BitchatMessage> =
+        compareBy<BitchatMessage> { orderingTime(it) }
+            .thenBy { sequenceOf(it.id) ?: Long.MAX_VALUE }
+            .thenBy { it.id }
+
+    fun order(messages: List<BitchatMessage>): List<BitchatMessage> =
+        if (messages.size < 2) messages else messages.sortedWith(comparator())
+
+    const val FUTURE_SKEW_ALLOWANCE_MS: Long = 5L * 60L * 1_000L
 
     fun clear() {
         synchronized(this) {

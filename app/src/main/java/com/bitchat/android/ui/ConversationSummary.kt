@@ -4,6 +4,8 @@ import com.bitchat.android.model.BitchatMessage
 import com.bitchat.android.model.BitchatMessageType
 import com.bitchat.android.model.DeliveryStatus
 import com.bitchat.android.model.GroupChat
+import com.bitchat.android.model.GroupRecord
+import com.bitchat.android.services.ConversationListPreferences
 import com.bitchat.android.services.PrivateMessageArrivalOrder
 
 /**
@@ -42,7 +44,11 @@ internal fun buildConversationSummaries(
     audioDurations: Map<String, Int> = emptyMap(),
     // Group names by group id. A group row shows its name, never the last
     // sender's name; without an entry the group falls back to the DM rule.
-    groupNames: Map<String, String> = emptyMap()
+    groupNames: Map<String, String> = emptyMap(),
+    // Group sender aliases: groupId (lowercase) -> member Nostr pubkey
+    // hex (lowercase) -> alias. The Chats preview prefix uses the alias
+    // over the stamped nickname, matching transcript sender labels.
+    groupSenderAliases: Map<String, Map<String, String>> = emptyMap()
 ): List<ConversationSummary> {
     if (privateChats.isEmpty()) return emptyList()
 
@@ -76,11 +82,10 @@ internal fun buildConversationSummaries(
         val messages = sourceMessages.distinctBy { it.id }
         if (messages.isEmpty()) return@mapNotNull null
 
-        fun activityOrder(message: BitchatMessage): Long =
-            PrivateMessageArrivalOrder.sequenceOf(message.id) ?: message.timestamp.time
-
+        // Latest by transcript (clamped sent) order, so a backfilled
+        // old message never becomes the Chats preview.
         val latest = messages.maxWithOrNull(
-            compareBy<BitchatMessage>(::activityOrder).thenBy { it.id }
+            PrivateMessageArrivalOrder.comparator()
         ) ?: return@mapNotNull null
         fun isOutgoing(message: BitchatMessage): Boolean =
             message.sender.lowercase() in currentUsers ||
@@ -90,7 +95,7 @@ internal fun buildConversationSummaries(
             isOutgoing(it) || it.sender == "system"
         }
         val latestIncoming = incoming.maxWithOrNull(
-            compareBy<BitchatMessage>(::activityOrder).thenBy { it.id }
+            PrivateMessageArrivalOrder.comparator()
         )
         val canonicalUnread = conversationID.lowercase() in unreadCanonicalIDs
         val persistedUnreadCount = unreadCountsByCanonicalID[conversationID.lowercase()] ?: 0
@@ -121,10 +126,16 @@ internal fun buildConversationSummaries(
 
         // Incoming group messages are prefixed with the sender's name,
         // WeChat-style ("Bob: hi"); outgoing ones and DMs keep the plain
-        // preview, since the reader already knows who sent them.
+        // preview, since the reader already knows who sent them. The
+        // sender's group alias beats the stamped nickname, as in the
+        // transcript. Messages received before sender pubkeys were
+        // stamped (pre-3ccd88a) have no pubkey and keep the nickname.
         val latestPreview = latest.conversationPreview(audioDurations[latest.id])
         val preview = if (isGroup && !isOutgoing(latest) && latest.sender != "system") {
-            "${latest.sender}: $latestPreview"
+            val alias = latest.senderNostrPubkey?.lowercase()?.let { pubkey ->
+                groupSenderAliases[conversationID.lowercase()]?.get(pubkey)
+            }?.takeIf { it.isNotBlank() }
+            "${alias ?: latest.sender}: $latestPreview"
         } else {
             latestPreview
         }
@@ -133,9 +144,8 @@ internal fun buildConversationSummaries(
             conversationID = conversationID,
             displayName = displayName,
             unreadCount = unreadCount,
-            latestMessageAt =
-                PrivateMessageArrivalOrder.receivedAtOf(latest.id) ?: latest.timestamp.time,
-            latestActivityOrder = activityOrder(latest),
+            latestMessageAt = PrivateMessageArrivalOrder.orderingTime(latest),
+            latestActivityOrder = PrivateMessageArrivalOrder.orderingTime(latest),
             latestMessageType = latest.type,
             latestMessagePreview = preview,
             latestMessageIsOutgoing = isOutgoing(latest),
@@ -154,6 +164,28 @@ internal fun buildConversationSummaries(
         )
     }
 }
+
+/**
+ * Re-keys stored group aliases (groupId -> member Noise key -> entry)
+ * by member Nostr pubkey, the identity stamped on incoming group
+ * messages. Active members only, blank aliases excluded — mirrors the
+ * transcript sender-label re-keying in MeshPeerListSheet.
+ */
+internal fun buildGroupSenderAliases(
+    groupRecords: Map<String, GroupRecord>,
+    groupAliases: Map<String, Map<String, ConversationListPreferences.GroupAliasEntry>>
+): Map<String, Map<String, String>> =
+    groupRecords.mapNotNull { (groupId, record) ->
+        val aliases = groupAliases[groupId.lowercase()].orEmpty()
+        if (aliases.isEmpty()) return@mapNotNull null
+        val byPubkey = record.activeMembers().mapNotNull { member ->
+            val alias = aliases[member.noiseKeyHex.lowercase()]
+                ?.alias?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            member.nostrPubkeyHex.lowercase() to alias
+        }.toMap()
+        if (byPubkey.isEmpty()) null else groupId.lowercase() to byPubkey
+    }.toMap()
 
 internal fun resolveConversationDisplayName(
     fallbackName: String,

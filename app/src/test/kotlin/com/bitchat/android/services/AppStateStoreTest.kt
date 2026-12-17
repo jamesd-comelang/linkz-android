@@ -190,29 +190,47 @@ class AppStateStoreTest {
     }
 
     @Test
-    fun `canonicalized private chat history keeps arrival order when peer clocks differ`() {
+    fun `canonicalized private chat history orders by clamped sent time when peer clocks differ`() {
         val noiseKeyHex = "01".repeat(32)
         val contactID = ContactIdentityResolver.contactConversationIdForNoiseKey(ByteArray(32) { 1 })
-        val firstArrival = BitchatMessage(
-            id = "first-arrival",
+        // Peer clock a day ahead: ordering clamps to receipt + 5 minutes,
+        // so a normal message sent later still lands after it instead of
+        // the skewed message pinning the end of the transcript forever.
+        val aheadClock = BitchatMessage(
+            id = "ahead-clock",
             sender = "alice",
-            content = "sent from a clock that is ahead",
-            timestamp = Date(3)
+            content = "sent from a clock that is a day ahead",
+            timestamp = Date(1_000_000L + 86_400_000L)
         )
-        val secondArrival = BitchatMessage(
-            id = "second-arrival",
+        val normalLater = BitchatMessage(
+            id = "normal-later",
+            sender = "alice",
+            content = "sent later on a normal clock",
+            timestamp = Date(1_400_000L)
+        )
+        // Peer clock behind: sorts at its stated time, even arriving last.
+        val behindClock = BitchatMessage(
+            id = "behind-clock",
             sender = "alice",
             content = "sent from a clock that is behind",
-            timestamp = Date(1)
+            timestamp = Date(940_000L)
         )
+        // Pre-record receipt times; addPrivateMessage's own record is a
+        // no-op for an already-recorded id.
+        PrivateMessageArrivalOrder.record(aheadClock.id, receivedAt = 1_000_000L)
+        PrivateMessageArrivalOrder.record(normalLater.id, receivedAt = 1_400_100L)
+        PrivateMessageArrivalOrder.record(behindClock.id, receivedAt = 1_500_000L)
 
-        AppStateStore.addPrivateMessage(contactID, firstArrival)
-        AppStateStore.addPrivateMessage(noiseKeyHex, secondArrival)
+        AppStateStore.addPrivateMessage(contactID, aheadClock)
+        AppStateStore.addPrivateMessage(noiseKeyHex, normalLater)
+        AppStateStore.addPrivateMessage(contactID, behindClock)
 
         assertEquals(
-            listOf(firstArrival, secondArrival),
+            listOf(behindClock, aheadClock, normalLater),
             AppStateStore.privateMessages.value[contactID]
         )
+        // Clamp is ordering-only: displayed timestamp is untouched.
+        assertEquals(1_000_000L + 86_400_000L, aheadClock.timestamp.time)
     }
 
     @Test

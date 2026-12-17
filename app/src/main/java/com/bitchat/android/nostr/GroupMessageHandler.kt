@@ -99,8 +99,9 @@ class GroupMessageHandler(
         groupId: String,
         action: String,
         text: String,
-        controlSequence: Long
-    ) -> Unit = { _, _, _, _ -> }
+        controlSequence: Long,
+        eventCreatedAtMs: Long
+    ) -> Unit = { _, _, _, _, _ -> }
 ) {
     companion object {
         private const val TAG = "GroupMessage"
@@ -324,7 +325,8 @@ class GroupMessageHandler(
                         }
                         if (keyManager.applyOwnerRename(groupId, control)) {
                             onOwnerControlApplied(
-                                groupId, control.action, name, control.controlSequence
+                                groupId, control.action, name, control.controlSequence,
+                                event.createdAt * 1_000L
                             )
                         }
                     }
@@ -336,7 +338,8 @@ class GroupMessageHandler(
                         }
                         if (keyManager.applyOwnerNotice(groupId, control)) {
                             onOwnerControlApplied(
-                                groupId, control.action, text, control.controlSequence
+                                groupId, control.action, text, control.controlSequence,
+                                event.createdAt * 1_000L
                             )
                         }
                     }

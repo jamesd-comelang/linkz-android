@@ -94,25 +94,35 @@ class ConversationSummaryTest {
     }
 
     @Test
-    fun `preview follows local arrival order instead of remote timestamp`() {
-        val first = incoming(
-            id = "first",
+    fun `preview follows clamped sent time instead of arrival order or skewed clock`() {
+        // Far-future peer clock clamps to receipt + 5 minutes (400_000),
+        // so it does not win the preview over a normal later message.
+        val skewed = incoming(
+            id = "skewed",
             sender = "alice",
-            timestamp = 900L,
-            content = "older arrival"
+            timestamp = 10_000_000L,
+            content = "skewed future message"
         )
-        val second = incoming(
-            id = "second",
+        val latest = incoming(
+            id = "latest",
             sender = "alice",
-            timestamp = 100L,
+            timestamp = 500_000L,
             content = "  latest\nmessage  "
         )
-        PrivateMessageArrivalOrder.record(first.id)
-        PrivateMessageArrivalOrder.record(second.id)
+        // Backfilled old message arrives last; arrival must not win.
+        val backfilled = incoming(
+            id = "backfilled",
+            sender = "alice",
+            timestamp = 100L,
+            content = "backfilled old message"
+        )
+        PrivateMessageArrivalOrder.record(skewed.id, receivedAt = 100_000L)
+        PrivateMessageArrivalOrder.record(latest.id, receivedAt = 500_100L)
+        PrivateMessageArrivalOrder.record(backfilled.id, receivedAt = 600_000L)
 
         val conversation = buildConversationSummaries(
             unreadConversationIDs = emptySet(),
-            privateChats = mapOf("alice-peer" to listOf(first, second)),
+            privateChats = mapOf("alice-peer" to listOf(skewed, latest, backfilled)),
             currentUserIdentifiers = setOf("me"),
             canonicalize = { it },
             isMessageRead = { true }

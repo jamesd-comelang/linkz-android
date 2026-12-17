@@ -179,11 +179,7 @@ object AppStateStore {
             val latest = matching
                 .flatMap { it.value }
                 .distinctBy { it.id }
-                .maxWithOrNull(
-                    compareBy<BitchatMessage> {
-                        PrivateMessageArrivalOrder.sequenceOf(it.id) ?: Long.MIN_VALUE
-                    }.thenBy { it.timestamp.time }
-                )
+                .maxWithOrNull(PrivateMessageArrivalOrder.comparator())
                 ?: return
             val compacted = _privateMessages.value.toMutableMap()
             matching.forEach { compacted.remove(it.key) }
@@ -381,7 +377,11 @@ object AppStateStore {
         PrivateMessageArrivalOrder.record(msg.id)
         val conversationID = ContactDirectory.canonicalConversationId(peerID)
         val map = _privateMessages.value.toMutableMap()
-        val list = (map[conversationID] ?: emptyList()) + msg
+        // Sent-time order, not append: a backfilled old message lands
+        // in its chronological place instead of at the end.
+        val list = PrivateMessageArrivalOrder.order(
+            (map[conversationID] ?: emptyList()) + msg
+        )
         map[conversationID] = list
         _privateMessages.value = ContactDirectory.canonicalizePrivateChats(map)
 

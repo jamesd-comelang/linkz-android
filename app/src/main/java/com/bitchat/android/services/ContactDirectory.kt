@@ -115,9 +115,10 @@ object ContactDirectory {
         }
 
         return merged.mapValues { (_, messages) ->
-            // A private message's timestamp comes from the sender and is not a reliable ordering
-            // signal when peers' clocks differ. Use the local receipt sequence so interleaved
-            // alias lists can be merged back into their global arrival order.
+            // Transcript order is clamped sender time with arrival
+            // sequence as tiebreak (see PrivateMessageArrivalOrder), so
+            // interleaved alias lists merge back into chronological
+            // order even when backfill delivered them out of order.
             PrivateMessageArrivalOrder.order(messages.distinctBy { it.id })
         }
     }
