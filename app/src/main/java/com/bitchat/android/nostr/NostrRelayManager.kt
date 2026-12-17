@@ -83,6 +83,16 @@ class NostrRelayManager private constructor() {
         var nextReconnectTime: Long? = null
     )
     
+    /**
+     * Fired when the first relay connects after none were connected
+     * (process start, airplane-mode return, network regain). The
+     * background runtime uses it for the group pull-recovery heal
+     * check: coming back online is when a missed rotation must heal,
+     * even if subscription lookback never re-delivers the message
+     * that would have triggered it. Null until wired.
+     */
+    @Volatile var onFirstRelayConnected: (() -> Unit)? = null
+
     // Published state
     private val _relays = MutableStateFlow<List<Relay>>(emptyList())
     val relays: StateFlow<List<Relay>> = _relays.asStateFlow()
@@ -467,6 +477,37 @@ class NostrRelayManager private constructor() {
         
         // Start periodic subscription validation
         startSubscriptionValidation()
+    }
+
+    /**
+     * The device regained a network (airplane mode off, Wi-Fi back).
+     * Reconnect backoff may have grown to minutes while offline;
+     * reset it and reconnect immediately instead of waiting out the
+     * timer. Already-connected/connecting relays are left alone, and
+     * live-location gating mirrors [connect].
+     */
+    fun onNetworkRegained() {
+        if (!desiredConnected.get()) return
+        Log.i(TAG, "Network regained; resetting relay reconnect backoff")
+        relaysList.forEach { relay ->
+            relay.reconnectAttempts = 0
+            relay.nextReconnectTime = null
+        }
+        reconnectJobs.values.forEach(Job::cancel)
+        reconnectJobs.clear()
+        scope.launch {
+            relaysList.forEach { relay ->
+                launch {
+                    val liveToken = liveLocationRelayTokens[relay.url]
+                        ?.takeIf { relay.url !in nonLiveRelayUrls }
+                    if (!connections.containsKey(relay.url) &&
+                        (liveToken == null || LiveLocationPrivacyGate.accepts(liveToken))
+                    ) {
+                        connectToRelay(relay.url, liveToken)
+                    }
+                }
+            }
+        }
     }
     
     /**
@@ -1249,6 +1290,7 @@ class NostrRelayManager private constructor() {
             }
             reconnectJobs.remove(relayUrl)?.cancel()
             Log.i(TAG, "Nostr relay connected: $relayUrl")
+            val wasAnyConnected = relaysList.any { it.isConnected }
             updateRelayStatus(relayUrl, true)
             
             // Restore all active subscriptions for this relay
@@ -1266,6 +1308,16 @@ class NostrRelayManager private constructor() {
                     )
                 ) {
                     messageQueue.markDelivered(delivery.queueId, relayUrl)
+                }
+            }
+
+            if (!wasAnyConnected) {
+                scope.launch {
+                    try {
+                        onFirstRelayConnected?.invoke()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onFirstRelayConnected callback failed: ${e.message}")
+                    }
                 }
             }
         }

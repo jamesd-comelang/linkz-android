@@ -133,9 +133,15 @@ class GroupMessageHandler(
                 }
                 if (envelope.marker != GROUP_MESSAGE_MARKER) return@launch
 
-                val record = keyManager.getRecord(groupId) ?: return@launch
+                val record = keyManager.getRecord(groupId) ?: run {
+                    Log.d(TAG, "dropping group message for unknown group ${groupId.take(16)}… (no local record)")
+                    return@launch
+                }
                 val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull()
-                    ?: return@launch
+                    ?: run {
+                        Log.d(TAG, "dropping group message for ${groupId.take(16)}… (no retained key versions)")
+                        return@launch
+                    }
                 if (!GroupChat.isKeyVersionRetained(envelope.keyVersion, currentVersion)) {
                     if (envelope.keyVersion > currentVersion) {
                         // Newer than we hold: we missed a rotation. Drop
@@ -159,15 +165,24 @@ class GroupMessageHandler(
                 if (member.noiseKeyHex.equals(keyManager.ownNoiseKeyHex(), ignoreCase = true)) {
                     return@launch
                 }
-                val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: return@launch
+                val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: run {
+                    Log.d(TAG, "dropping group message: key bytes missing for v${envelope.keyVersion}")
+                    return@launch
+                }
                 val plaintext = GroupChat.openEnvelope(envelope, key, groupId, member.noiseKeyHex)
                     ?: run {
                         Log.d(TAG, "dropping group message: decrypt failed")
                         return@launch
                     }
-                val payload = GroupMessagePayload.decode(plaintext) ?: return@launch
+                val payload = GroupMessagePayload.decode(plaintext) ?: run {
+                    Log.d(TAG, "dropping group message: malformed payload")
+                    return@launch
+                }
                 val message = BitchatMessage.fromBinaryPayload(payload.messageBytes)
-                    ?: return@launch
+                    ?: run {
+                        Log.d(TAG, "dropping group message: malformed message bytes")
+                        return@launch
+                    }
 
                 // Membership is checked after decrypt: the sequence the
                 // cutoff rule needs lives inside the ciphertext.
@@ -247,7 +262,10 @@ class GroupMessageHandler(
      * stored its own change at send time.
      */
     private fun handleControlEvent(groupId: String, event: NostrEvent, envelope: WireEnvelope) {
-        val record = keyManager.getRecord(groupId) ?: return
+        val record = keyManager.getRecord(groupId) ?: run {
+            Log.d(TAG, "dropping control event for unknown group ${groupId.take(16)}… (no local record)")
+            return
+        }
         val sender = record.memberForNostrPubkey(event.pubkey.lowercase()) ?: run {
             Log.d(TAG, "dropping control event from non-member ${event.pubkey.take(8)}…")
             return
@@ -259,7 +277,10 @@ class GroupMessageHandler(
         if (sender.noiseKeyHex.equals(keyManager.ownNoiseKeyHex(), ignoreCase = true)) {
             return
         }
-        val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull() ?: return
+        val currentVersion = keyManager.retainedKeyVersions(groupId).maxOrNull() ?: run {
+            Log.d(TAG, "dropping control event for ${groupId.take(16)}… (no retained key versions)")
+            return
+        }
         if (!GroupChat.isKeyVersionRetained(envelope.keyVersion, currentVersion)) {
             if (envelope.keyVersion > currentVersion) {
                 // Same pull-recovery signal as messages: a control
@@ -272,7 +293,10 @@ class GroupMessageHandler(
             }
             return
         }
-        val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: return
+        val key = keyManager.keyBytes(groupId, envelope.keyVersion) ?: run {
+            Log.d(TAG, "dropping control event: key bytes missing for v${envelope.keyVersion}")
+            return
+        }
         val plaintext = GroupChat.openEnvelope(envelope, key, groupId, sender.noiseKeyHex)
             ?: run {
                 Log.d(TAG, "dropping control event: decrypt failed")

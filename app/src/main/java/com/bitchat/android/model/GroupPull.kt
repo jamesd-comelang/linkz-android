@@ -43,13 +43,30 @@ const val GROUP_PULL_ATTEMPT_TIMEOUT_MS: Long = 45_000L
 const val GROUP_PULL_CHAIN_COOLDOWN_MS: Long = 5 * 60_000L
 
 /**
- * Open / app-start heal threshold: pull only when the last successful
- * bundle sync is older than this (or a newer key version was seen since
- * that sync). A member cannot know it is stale while idle, so this is a
- * periodic safety net for a missed rotation in a quiet group — daily,
- * not on every open, so the owner is not DM-spammed.
+ * Open / app-start / relay-reconnect heal threshold: pull when the last
+ * advancing bundle sync is older than this (or a newer key version was
+ * seen since that sync). A member cannot know it is stale while idle,
+ * so this is the periodic safety net for a missed rotation — the
+ * 2026-12-16 live test showed 24h is far too long: an equal-revision
+ * nickname re-push refreshed the sync clock, the gate stayed closed,
+ * and a message sent during 2 missed rotations never backfilled. 1h
+ * bounds the owner's DM load (with the 5-min chain cooldown and the
+ * already-current ack ending most chains at the first responder)
+ * while healing within the hour. [lastSyncMs] only advances on a
+ * version/revision advance, never on an equal-revision re-push.
  */
-const val GROUP_PULL_STALE_SYNC_MS: Long = 24 * 60 * 60_000L
+const val GROUP_PULL_STALE_SYNC_MS: Long = 60 * 60_000L
+
+/**
+ * DM content prefix for a pull already-current ack. When a responder
+ * holds nothing newer than the requester, it answers with this small
+ * ack instead of silence, so the requester's chain ends at the first
+ * responder instead of timing out on every member. Old clients do not
+ * know the prefix and render it as a chat message — but an old client
+ * never sends a pull request in the first place, and a new requester
+ * asking an old responder simply gets silence and walks on, as before.
+ */
+const val GROUP_PULL_ACK_DM_PREFIX: String = "linkz-group-pull-ack-v1:"
 
 /**
  * Minimum gap between bundle responses to the same requester for the
@@ -101,6 +118,45 @@ object GroupPullCodec {
 }
 
 /**
+ * Already-current ack, DM-carried: the responder's current key version
+ * and roster revision. The requester ends its chain when an ack from an
+ * ACTIVE roster member shows nothing newer than it already holds. A
+ * forged ack can only end a chain early (the next trigger retries);
+ * it carries no key material and grants nothing.
+ */
+data class GroupPullAck(
+    val groupId: String,
+    val keyVersion: Int,
+    val rosterRevision: Long,
+    val protocolVersion: Int = GROUP_PROTOCOL_VERSION
+) {
+    fun isWellFormed(): Boolean =
+        GroupChat.isValidGroupId(groupId) &&
+            keyVersion in 0..1_000_000 &&
+            rosterRevision in 0..1_000_000_000L &&
+            protocolVersion >= 1
+}
+
+object GroupPullAckCodec {
+    private val gson = Gson()
+
+    fun encode(ack: GroupPullAck): String = gson.toJson(ack)
+
+    /** Parse a pull ack; null on anything malformed. Never throws. */
+    fun decode(json: String?): GroupPullAck? {
+        if (json.isNullOrBlank()) return null
+        val ack = try {
+            gson.fromJson(json, GroupPullAck::class.java)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        @Suppress("SENSELESS_COMPARISON")
+        if (ack.groupId == null) return null
+        return ack.takeIf { it.isWellFormed() }
+    }
+}
+
+/**
  * DM content that carries a group pull request. Implemented by
  * `services/GroupKeyManager`; both DM receive paths consult it next to
  * the bundle consumer. Same contract: true when the content carried the
@@ -145,7 +201,7 @@ sealed interface GroupPullDecision {
     /** Requester is not an ACTIVE member (removed, left, or never on the roster). Send nothing. */
     data class DenyNotActiveMember(val reason: String) : GroupPullDecision
 
-    /** Requester already holds our current version + revision. Send nothing. */
+    /** Requester already holds our current version + revision. Answer with an ack, no bundle. */
     data class DenyAlreadyCurrent(val requester: GroupMember) : GroupPullDecision
 
     /**
@@ -199,11 +255,12 @@ fun authorizeGroupPull(
 }
 
 /**
- * Whether an open / app-start trigger should start a pull chain.
- * Pull when a newer key version was seen after the last successful
- * sync, or when that sync is older than [GROUP_PULL_STALE_SYNC_MS] —
- * and only when the chain cooldown has elapsed. A group that synced
- * recently and saw nothing newer does not pull: no DM spam on open.
+ * Whether an open / app-start / relay-reconnect trigger should start a
+ * pull chain. Pull when a newer key version was seen after the last
+ * advancing sync, or when that sync is older than
+ * [GROUP_PULL_STALE_SYNC_MS] — and only when the chain cooldown has
+ * elapsed. A group that advanced recently and saw nothing newer does
+ * not pull: no DM spam on open.
  */
 fun shouldPullOnOpenOrStart(
     lastSyncMs: Long,
