@@ -207,6 +207,31 @@ class GroupPullTest {
     }
 
     @Test
+    fun `stale threshold is one hour, not a day`() {
+        // 2026-12-16 live test: 24h gate + nickname re-push refreshing
+        // the sync clock meant a missed rotation never healed.
+        assertEquals(60 * 60_000L, GROUP_PULL_STALE_SYNC_MS)
+        val now = 10 * GROUP_PULL_STALE_SYNC_MS
+        // 59 min since advancing sync: no pull. 61 min: pull.
+        assertFalse(shouldPullOnOpenOrStart(now - 59 * 60_000, 0, 0, now))
+        assertTrue(shouldPullOnOpenOrStart(now - 61 * 60_000, 0, 0, now))
+    }
+
+    @Test
+    fun `ack codec round-trips and rejects malformed`() {
+        val record = record(listOf(member(1, seq = 1, role = GroupRole.OWNER)))
+        val ack = GroupPullAck(record.groupId, keyVersion = 3, rosterRevision = 7L)
+        assertEquals(ack, GroupPullAckCodec.decode(GroupPullAckCodec.encode(ack)))
+        assertNull(GroupPullAckCodec.decode("not json"))
+        assertNull(GroupPullAckCodec.decode("{}"))
+        assertNull(
+            GroupPullAckCodec.decode(
+                """{"groupId":"${record.groupId}","keyVersion":-1,"rosterRevision":1}"""
+            )
+        )
+    }
+
+    @Test
     fun `newer version signal gated only by cooldown`() {
         val now = 1_000_000_000L
         assertTrue(shouldPullOnNewerVersion(0, now))

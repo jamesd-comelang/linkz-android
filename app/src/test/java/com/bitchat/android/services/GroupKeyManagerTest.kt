@@ -6,7 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.model.GROUP_BUNDLE_DM_PREFIX
+import com.bitchat.android.model.GROUP_PULL_ACK_DM_PREFIX
 import com.bitchat.android.model.GROUP_PULL_DM_PREFIX
+import com.bitchat.android.model.GroupPullAck
+import com.bitchat.android.model.GroupPullAckCodec
 import com.bitchat.android.model.GROUP_REMOVAL_DM_PREFIX
 import com.bitchat.android.model.GroupPullCodec
 import com.bitchat.android.model.GroupPullRequest
@@ -1014,6 +1017,108 @@ class GroupKeyManagerTest {
 
         // Plain DM is not a pull request.
         assertFalse(manager.tryConsumePullRequest(null, "%064x".format(0xB1), "hello"))
+    }
+
+    @Test
+    fun `already-current pull requester gets an ack, not a bundle`() {
+        val (rev1, _, _) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        val sent = mutableListOf<Pair<String, String>>()
+        manager.groupDmSender = GroupKeyManager.GroupDmSender { content, nostrPubkey, _ ->
+            sent += content to nostrPubkey
+            true
+        }
+        // Member B already holds v1 rev 1: ack, no bundle.
+        val content = GROUP_PULL_DM_PREFIX + Base64.encodeToString(
+            GroupPullCodec.encode(
+                GroupPullRequest(rev1.groupId, 1, 1L, System.currentTimeMillis())
+            ).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        assertTrue(manager.tryConsumePullRequest(null, "%064x".format(0xB1), content))
+        assertEquals(1, sent.size)
+        assertTrue(sent[0].first.startsWith(GROUP_PULL_ACK_DM_PREFIX))
+        val ackJson = String(
+            Base64.decode(
+                sent[0].first.removePrefix(GROUP_PULL_ACK_DM_PREFIX),
+                Base64.URL_SAFE or Base64.NO_WRAP
+            ),
+            Charsets.UTF_8
+        )
+        val ack = GroupPullAckCodec.decode(ackJson)!!
+        assertEquals(1, ack.keyVersion)
+        assertEquals(1L, ack.rosterRevision)
+    }
+
+    @Test
+    fun `pull ack DM is consumed, malformed ack never reaches transcript`() {
+        val (rev1, _, _) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        fun ackContent(ack: GroupPullAck) = GROUP_PULL_ACK_DM_PREFIX + Base64.encodeToString(
+            GroupPullAckCodec.encode(ack).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        // Active member B ack: consumed.
+        assertTrue(
+            manager.tryConsumePullRequest(
+                null, "%064x".format(0xB1),
+                ackContent(GroupPullAck(rev1.groupId, 1, 1L))
+            )
+        )
+        // Stranger ack: consumed (ignored), never rendered.
+        assertTrue(
+            manager.tryConsumePullRequest(
+                null, "%064x".format(0x99),
+                ackContent(GroupPullAck(rev1.groupId, 9, 9L))
+            )
+        )
+        // Malformed ack: consumed.
+        assertTrue(
+            manager.tryConsumePullRequest(
+                null, "%064x".format(0xB1), GROUP_PULL_ACK_DM_PREFIX + "!!!"
+            )
+        )
+    }
+
+    @Test
+    fun `equal-revision bundle does not refresh heal sync clock, advancing does`() {
+        val (rev1, rev2, key2) = pullFixture()
+        manager.saveRecord(rev1)
+        manager.storeKeyVersion(rev1.groupId, 1, ByteArray(32) { 1 }, 1L)
+        val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(fakeNoiseKey(0xB))
+        val dataManager = DataManager(context)
+        fun lastSyncMs(): Long {
+            val json = dataManager.loadGroupPullState() ?: return 0L
+            val type = object :
+                com.google.gson.reflect.TypeToken<Map<String, Map<String, Long>>>() {}.type
+            val states: Map<String, Map<String, Long>> = gson.fromJson(json, type)
+            return states[rev1.groupId]?.get("lastSyncMs") ?: 0L
+        }
+
+        // Advancing bundle (rev1 -> rev2, v1 -> v2): sync clock set.
+        val before = System.currentTimeMillis()
+        assertTrue(manager.tryConsumeBundle(peerId, null, bundleContent(rev2, 2, key2)))
+        assertTrue(lastSyncMs() >= before)
+
+        // Backdate the clock, then re-consume the SAME bundle (equal
+        // revision, like an owner nickname re-push): clock must not move.
+        val backdated = before - 2 * 60 * 60_000L
+        dataManager.saveGroupPullState(
+            gson.toJson(
+                mapOf(
+                    rev1.groupId to mapOf(
+                        "lastSyncMs" to backdated,
+                        "lastChainStartMs" to 0L,
+                        "newerVersionSeenMs" to 0L,
+                        "pendingKeyVersion" to 0L
+                    )
+                )
+            )
+        )
+        assertTrue(manager.tryConsumeBundle(peerId, null, bundleContent(rev2, 2, key2)))
+        assertEquals(backdated, lastSyncMs())
     }
 
     companion object {

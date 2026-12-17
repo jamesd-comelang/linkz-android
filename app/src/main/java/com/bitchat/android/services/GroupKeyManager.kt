@@ -39,7 +39,10 @@ import com.bitchat.android.model.GroupBundleConsumer
 import com.bitchat.android.model.GroupJoinPayload
 import com.bitchat.android.model.GROUP_PULL_ATTEMPT_TIMEOUT_MS
 import com.bitchat.android.model.GROUP_PULL_CHAIN_COOLDOWN_MS
+import com.bitchat.android.model.GROUP_PULL_ACK_DM_PREFIX
 import com.bitchat.android.model.GROUP_PULL_DM_PREFIX
+import com.bitchat.android.model.GroupPullAck
+import com.bitchat.android.model.GroupPullAckCodec
 import com.bitchat.android.model.GroupPullCodec
 import com.bitchat.android.model.GroupPullDecision
 import com.bitchat.android.model.GroupPullRateLimiter
@@ -212,6 +215,11 @@ class GroupKeyManager private constructor(
     private val pullStateLock = Any()
     private val pullChainsInFlight = mutableSetOf<String>()
     private val pullResponseLimiter = GroupPullRateLimiter()
+    private val pullAckLimiter = GroupPullRateLimiter()
+
+    /** Latest already-current ack per group, with receipt time. Ends a pull chain early. */
+    private data class ReceivedPullAck(val ack: GroupPullAck, val receivedAtMs: Long)
+    private val receivedPullAcks = java.util.concurrent.ConcurrentHashMap<String, ReceivedPullAck>()
 
     private fun loadPullStates(): MutableMap<String, GroupPullState> {
         val json = dataManager.loadGroupPullState() ?: return mutableMapOf()
@@ -1473,20 +1481,26 @@ class GroupKeyManager private constructor(
             storeJoinPayloadJson(record.groupId, GroupChat.encodeJoinPayload(payload))
         }
         Log.d(TAG, "consumeBundle: stored ${record.groupId.take(16)}… v${bundle.keyVersion} rev ${record.rosterRevision}")
-        // Pull bookkeeping: a landed bundle is a successful sync. When
-        // it advances version or revision, the Nostr layer re-opens the
-        // broadcast subscription so the relay lookback re-delivers
-        // messages dropped under the newer key (drop + re-fetch).
+        // Pull bookkeeping: only an ADVANCING bundle counts as a sync
+        // for the heal gate. An equal-revision re-push (owner nickname
+        // refresh on Chat Info open) must not reset the stale clock —
+        // that closed the gate in the 2026-12-16 live test and the
+        // missed-rotation message never backfilled. First bundle for
+        // a group counts (previous version/revision are 0). When the
+        // bundle advances, the Nostr layer re-opens the broadcast
+        // subscription so the relay lookback re-delivers messages
+        // dropped under the newer key (drop + re-fetch) — including
+        // the first bundle, so pre-join history backfills too.
         val advanced = bundle.keyVersion > previousVersion ||
             record.rosterRevision > previousRevision
         updatePullState(record.groupId) { state ->
             state.copy(
-                lastSyncMs = System.currentTimeMillis(),
+                lastSyncMs = if (advanced) System.currentTimeMillis() else state.lastSyncMs,
                 pendingKeyVersion = if (bundle.keyVersion >= state.pendingKeyVersion) 0
                 else state.pendingKeyVersion
             )
         }
-        if (advanced && existing != null) {
+        if (advanced) {
             try {
                 onBundleAdvanced?.invoke(record.groupId)
             } catch (e: Exception) {
@@ -1609,6 +1623,9 @@ class GroupKeyManager private constructor(
         senderNostrPubkeyHex: String?,
         content: String
     ): Boolean {
+        if (content.startsWith(GROUP_PULL_ACK_DM_PREFIX)) {
+            return tryConsumePullAck(senderPeerID, senderNostrPubkeyHex, content)
+        }
         if (!content.startsWith(GROUP_PULL_DM_PREFIX)) return false
         Log.d(
             TAG,
@@ -1643,8 +1660,10 @@ class GroupKeyManager private constructor(
             is GroupPullDecision.Serve -> servePullRequest(record, decision.requester, request)
             is GroupPullDecision.DenyNotActiveMember ->
                 Log.d(TAG, "consumePullRequest: denied for ${request.groupId.take(16)}…: ${decision.reason}")
-            is GroupPullDecision.DenyAlreadyCurrent ->
-                Log.d(TAG, "consumePullRequest: requester already current at v$ourVersion; nothing sent")
+            is GroupPullDecision.DenyAlreadyCurrent -> {
+                Log.d(TAG, "consumePullRequest: requester already current at v$ourVersion; acking")
+                sendPullAck(record, decision.requester, ourVersion)
+            }
             is GroupPullDecision.ResponderBehind -> {
                 Log.d(
                     TAG,
@@ -1732,6 +1751,94 @@ class GroupKeyManager private constructor(
     }
 
     /**
+     * Answer an already-current pull request with a small ack carrying
+     * our version + revision, so the requester's chain ends here
+     * instead of timing out on every responder. Rate-limited like
+     * bundle responses (separate limiter, so an ack never blocks a
+     * genuine bundle serve moments later).
+     */
+    private fun sendPullAck(record: GroupRecord, requester: GroupMember, ourVersion: Int) {
+        val limiterKey = "${record.groupId}|${requester.noiseKeyHex.lowercase()}"
+        if (!pullAckLimiter.allow(limiterKey, System.currentTimeMillis())) {
+            Log.d(TAG, "servePull: rate-limited ack to ${requester.noiseKeyHex.take(8)}…")
+            return
+        }
+        val ack = GroupPullAck(record.groupId, ourVersion, record.rosterRevision)
+        val content = GROUP_PULL_ACK_DM_PREFIX + Base64.encodeToString(
+            GroupPullAckCodec.encode(ack).toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        val sent = sendGroupDm(content, requester)
+        Log.d(
+            TAG,
+            "servePull: ack ${record.groupId.take(16)}… v$ourVersion rev ${record.rosterRevision} to " +
+                "${requester.noiseKeyHex.take(8)}… " + if (sent) "accepted" else "dropped (no route)"
+        )
+    }
+
+    /**
+     * Consume an already-current ack. Fail closed: the group must be
+     * known and the authenticated sender an ACTIVE roster member.
+     * The ack only ends a pull chain early; it grants nothing, so a
+     * forged ack's worst case is one delayed heal until the next
+     * trigger. Always returns true (prefix matched) so the DM never
+     * reaches the transcript.
+     */
+    private fun tryConsumePullAck(
+        senderPeerID: String?,
+        senderNostrPubkeyHex: String?,
+        content: String
+    ): Boolean {
+        val ack = try {
+            val encoded = content.removePrefix(GROUP_PULL_ACK_DM_PREFIX)
+            val bytes = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP)
+            GroupPullAckCodec.decode(String(bytes, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        } ?: run {
+            Log.w(TAG, "consumePullAck: malformed ack")
+            return true
+        }
+        val record = getRecord(ack.groupId) ?: run {
+            Log.d(TAG, "consumePullAck: unknown group ${ack.groupId.take(16)}…; ignored")
+            return true
+        }
+        val sender = when {
+            senderNostrPubkeyHex != null ->
+                record.memberForNostrPubkey(senderNostrPubkeyHex.lowercase())
+            senderPeerID != null -> record.members.firstOrNull { member ->
+                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+                    ?.equals(senderPeerID.lowercase()) == true
+            }
+            else -> null
+        }
+        if (sender == null || sender.status != GroupMemberStatus.ACTIVE) {
+            Log.d(TAG, "consumePullAck: sender not an active member; ignored")
+            return true
+        }
+        receivedPullAcks[ack.groupId] = ReceivedPullAck(ack, System.currentTimeMillis())
+        Log.d(
+            TAG,
+            "pull: ack for ${ack.groupId.take(16)}… from ${sender.noiseKeyHex.take(8)}… " +
+                "at v${ack.keyVersion} rev ${ack.rosterRevision}"
+        )
+        return true
+    }
+
+    /**
+     * True when an ack received since [chainStartMs] confirms the
+     * responder holds nothing newer than we do.
+     */
+    private fun ackConfirmsCurrent(groupId: String, chainStartMs: Long): Boolean {
+        val received = receivedPullAcks[groupId] ?: return false
+        if (received.receivedAtMs < chainStartMs) return false
+        val heldVersion = retainedKeyVersions(groupId).maxOrNull() ?: 0
+        val heldRevision = getRecord(groupId)?.rosterRevision ?: 0L
+        return received.ack.keyVersion <= heldVersion &&
+            received.ack.rosterRevision <= heldRevision
+    }
+
+    /**
      * Send one group DM to a roster member. Prefers the direct
      * gift-wrap sender (reaches non-contacts); falls back to the
      * router DM sender (mesh / contacts). False when neither is wired
@@ -1787,27 +1894,53 @@ class GroupKeyManager private constructor(
     }
 
     /**
-     * Group-open heal check. Pulls only when a newer version was seen
-     * since the last sync or that sync is older than the stale
-     * threshold — never unconditionally on open.
+     * Heal check for one group, from group open / app start / relay
+     * reconnect. The member actively DMs the owner (then members) to
+     * confirm its version when the last advancing sync is older than
+     * the stale threshold or a newer version was seen since — bounded
+     * by the chain cooldown, and an already-current ack ends the chain
+     * at the first responder. Gated-off decisions are logged: the
+     * 2026-12-16 live test was undiagnosable because a closed gate
+     * looked exactly like nothing happening.
      */
-    fun maybeHealOnOpen(groupId: String) {
+    fun maybeHealOnOpen(groupId: String, source: String = "group open") {
         val record = getRecord(groupId) ?: return
         if (isOwner(record)) return
         val state = pullState(groupId)
+        val now = System.currentTimeMillis()
         if (shouldPullOnOpenOrStart(
                 state.lastSyncMs, state.newerVersionSeenMs,
-                state.lastChainStartMs, System.currentTimeMillis()
+                state.lastChainStartMs, now
             )
         ) {
-            startPullChain(groupId, "group open, sync stale or newer version pending")
+            startPullChain(groupId, "$source, sync stale or newer version pending")
+        } else {
+            val syncAgeMin = if (state.lastSyncMs == 0L) -1
+            else (now - state.lastSyncMs) / 60_000
+            Log.d(
+                TAG,
+                "pull: heal check ($source) for ${groupId.take(16)}… gated off " +
+                    "(last advancing sync ${syncAgeMin}min ago, " +
+                    "newerSeen=${state.newerVersionSeenMs > state.lastSyncMs}, " +
+                    "chain ${if (state.lastChainStartMs == 0L) -1 else (now - state.lastChainStartMs) / 60_000}min ago)"
+            )
         }
     }
 
     /** App-start heal check for every group this device belongs to. */
-    fun healAllOnAppStart() {
+    fun healAllOnAppStart() = healAll("app start")
+
+    /**
+     * Relay-reconnect heal check for every group. Coming back online
+     * is exactly when a missed rotation must heal: subscription
+     * lookback may re-deliver the newer-version message (which also
+     * triggers), but if it does not, this check still asks the owner.
+     */
+    fun healAllOnRelayReconnect() = healAll("relay reconnect")
+
+    private fun healAll(source: String) {
         for (groupId in _groupRecords.value.keys) {
-            runCatching { maybeHealOnOpen(groupId) }
+            runCatching { maybeHealOnOpen(groupId, source) }
         }
     }
 
@@ -1831,7 +1964,8 @@ class GroupKeyManager private constructor(
                 val record = getRecord(groupId) ?: return@launch
                 val startVersion = retainedKeyVersions(groupId).maxOrNull() ?: 0
                 val startRevision = record.rosterRevision
-                updatePullState(groupId) { it.copy(lastChainStartMs = System.currentTimeMillis()) }
+                val chainStartMs = System.currentTimeMillis()
+                updatePullState(groupId) { it.copy(lastChainStartMs = chainStartMs) }
                 val responders = groupPullResponderOrder(record, ownNoiseKeyHex())
                 Log.d(
                     TAG,
@@ -1840,6 +1974,7 @@ class GroupKeyManager private constructor(
                 )
                 for (responder in responders) {
                     if (hasAdvanced(groupId, startVersion, startRevision)) break
+                    if (ackConfirmsCurrent(groupId, chainStartMs)) break
                     val request = GroupPullRequest(
                         groupId = groupId,
                         knownKeyVersion = retainedKeyVersions(groupId).maxOrNull() ?: 0,
@@ -1860,11 +1995,17 @@ class GroupKeyManager private constructor(
                     val deadline = System.currentTimeMillis() + GROUP_PULL_ATTEMPT_TIMEOUT_MS
                     while (System.currentTimeMillis() < deadline) {
                         if (hasAdvanced(groupId, startVersion, startRevision)) break
+                        if (ackConfirmsCurrent(groupId, chainStartMs)) break
                         delay(2_000L)
                     }
                 }
                 if (hasAdvanced(groupId, startVersion, startRevision)) {
                     Log.d(TAG, "pull: healed ${groupId.take(16)}… to v${retainedKeyVersions(groupId).maxOrNull()}")
+                } else if (ackConfirmsCurrent(groupId, chainStartMs)) {
+                    Log.d(TAG, "pull: confirmed current for ${groupId.take(16)}… at v$startVersion rev $startRevision")
+                    // A confirmed-current check is a successful sync for
+                    // gate purposes: do not re-ask every open.
+                    updatePullState(groupId) { it.copy(lastSyncMs = System.currentTimeMillis()) }
                 } else {
                     Log.d(
                         TAG,

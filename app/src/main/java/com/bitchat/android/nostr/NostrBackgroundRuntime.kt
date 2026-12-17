@@ -1,6 +1,9 @@
 package com.bitchat.android.nostr
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import com.bitchat.android.geohash.ChannelID
 import com.bitchat.android.geohash.GeohashNostrPrivacyPolicy
@@ -38,6 +41,7 @@ object NostrBackgroundRuntime {
     internal val participants = GeohashParticipantStore()
 
     @Volatile private var initialized = false
+    @Volatile private var networkCallbackRegistered = false
     @Volatile private var activeGeohash: String? = null
     @Volatile private var activeGeohashLiveToken: Long? = null
     @Volatile private var conversationGeohash: String? = null
@@ -60,6 +64,16 @@ object NostrBackgroundRuntime {
             // Publish readiness only after every process-owned dependency is available.
             initialized = true
         }
+
+        // Pull-recovery heal on relay reconnect + network regain.
+        // Airplane-mode return can leave reconnect backoff at minutes
+        // and the heal gate closed; both paths make coming back
+        // online actively confirm group versions with the owner.
+        val relayManager = NostrRelayManager.getInstance(app)
+        relayManager.onFirstRelayConnected = {
+            GroupKeyManager.getInstance(application).healAllOnRelayReconnect()
+        }
+        registerNetworkRegainCallback(app, relayManager)
 
         subscriptions.connect()
         subscribeAccountDm()
@@ -97,6 +111,28 @@ object NostrBackgroundRuntime {
                 handler = { event -> eventProcessor.onGroupMessage(event) }
             )
             activeGroupIds += groupId
+        }
+    }
+
+    private fun registerNetworkRegainCallback(
+        app: Application,
+        relayManager: NostrRelayManager
+    ) {
+        if (networkCallbackRegistered) return
+        networkCallbackRegistered = true
+        try {
+            val connectivity =
+                app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return
+            connectivity.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        relayManager.onNetworkRegained()
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "network callback registration failed: ${e.message}")
         }
     }
 
