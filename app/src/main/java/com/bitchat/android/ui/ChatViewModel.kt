@@ -733,23 +733,27 @@ class ChatViewModel(
                     }
                 // Group transcript rows identify the sender by verified
                 // Nostr pubkey hex (senderPhotoLookupKey), not by mesh
-                // peer ID, so mutual favorites' cached photos/nicknames
-                // are also keyed by that hex below. Group members are
-                // contacts-only, so this covers every group sender whose
-                // photo is cached.
+                // peer ID, so cached photos/nicknames are also keyed by
+                // that hex below. Mutual favorites cover contacts, but a
+                // group member need not be a contact — the roster map
+                // covers every active member of every known group.
                 val nostrHexByPeerId = mutualRelationships.mapNotNull { relationship ->
                     val peerId = ContactIdentityResolver.peerIdForNoiseKey(
                         relationship.peerNoisePublicKey
                     )
                     val nostrHex = relationship.peerNostrPublicKey
                         ?.let { ContactIdentityResolver.nostrPubkeyHex(it) }
+                        ?.lowercase()
                     if (nostrHex == null) null else peerId to nostrHex
-                }.toMap()
+                }.toMap() + groupMemberNostrHexByPeerId(groupRecords.value) { noiseKeyHex ->
+                    ContactIdentityResolver.peerIdForNoiseKeyHex(noiseKeyHex)
+                }
                 val peerIDs = (
                     dataManager.favoritePeers +
                         state.connectedPeers.value +
                         dataManager.listPeerProfileIDs() +
-                        mutualFingerprints
+                        mutualFingerprints +
+                        nostrHexByPeerId.keys
                     ).toSet()
                 val photos = mutableMapOf<String, androidx.compose.ui.graphics.ImageBitmap>()
                 val nicknames = mutableMapOf<String, String>()
@@ -781,7 +785,9 @@ class ChatViewModel(
         try {
             com.bitchat.android.services.ProfileSyncManager.getInstance(getApplication())
                 .fetchOnChatOpen(peerID)
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            Log.w(TAG, "Profile fetch for ${peerID.take(8)} failed: ${e.message}")
+        }
     }
 
     /**
@@ -793,15 +799,35 @@ class ChatViewModel(
      */
     fun maybeFetchGroupMemberProfiles(groupId: String) {
         try {
-            val record = groupKeyManager.getRecord(groupId) ?: return
-            val ownNoise = groupKeyManager.ownNoiseKeyHex()
-            for (member in record.members) {
-                if (member.status != com.bitchat.android.model.GroupMemberStatus.ACTIVE) continue
-                if (member.noiseKeyHex.equals(ownNoise, ignoreCase = true)) continue
-                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
-                    ?.let { maybeFetchPeerProfile(it) }
+            val record = groupKeyManager.getRecord(groupId)
+            if (record == null) {
+                Log.d(TAG, "Group member profile fetch: no record for ${groupId.take(14)}")
+                return
             }
-        } catch (_: Exception) { }
+            val ownNoise = groupKeyManager.ownNoiseKeyHex()
+            var fetching = 0
+            for (member in record.members) {
+                if (member.status != com.bitchat.android.model.GroupMemberStatus.ACTIVE) {
+                    Log.d(TAG, "Group member profile fetch: skip non-active ${member.noiseKeyHex.take(8)}")
+                    continue
+                }
+                if (member.noiseKeyHex.equals(ownNoise, ignoreCase = true)) continue
+                val peerId = ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+                if (peerId == null) {
+                    Log.w(TAG, "Group member profile fetch: bad Noise key ${member.noiseKeyHex.take(8)}")
+                    continue
+                }
+                fetching++
+                maybeFetchPeerProfile(peerId)
+            }
+            Log.d(
+                TAG,
+                "Group member profile fetch: ${record.members.size} members, " +
+                    "fetching $fetching for ${groupId.take(14)}"
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Group member profile fetch failed: ${e.message}")
+        }
     }
 
     /**

@@ -205,18 +205,33 @@ class ProfileSyncManager private constructor(
      * or when no Nostr route to the peer exists.
      */
     override fun fetchOverNostr(peerID: String, version: Long, photoHashHex: String?) {
-        if (peerID.isBlank()) return
-        if (!isStale(peerID, version, photoHashHex)) return
-        if (recentlyRequested(peerID, version)) return
+        if (peerID.isBlank()) {
+            Log.d(TAG, "Profile fetch skipped: blank peer ID")
+            return
+        }
+        if (!isStale(peerID, version, photoHashHex)) {
+            Log.d(TAG, "Profile fetch skipped for ${peerID.take(8)}: cached copy current")
+            return
+        }
+        if (recentlyRequested(peerID, version)) {
+            Log.d(TAG, "Profile fetch skipped for ${peerID.take(8)}: cooldown")
+            return
+        }
         val transport = NostrTransport.getInstance(appContext)
         val senderPeerID = transport.myPeerID
-        if (senderPeerID.isBlank()) return
+        if (senderPeerID.isBlank()) {
+            Log.w(TAG, "Profile fetch skipped for ${peerID.take(8)}: own peer ID not set")
+            return
+        }
         val cachedVersion = cachedRecord(peerID)?.version ?: 0L
         Log.d(TAG, "Requesting profile from ${peerID.take(8)} (have v$cachedVersion)")
         val request = ProfileSync.encodeRequest(cachedVersion)
         val embedded = NostrEmbeddedBitChat.encodeProfilePacketForNostr(
             NoisePayloadType.PROFILE_REQUEST, request, peerID, senderPeerID
-        ) ?: return
+        ) ?: run {
+            Log.w(TAG, "Profile fetch for ${peerID.take(8)}: packet encode failed")
+            return
+        }
         markRequested(peerID, version)
         transport.sendProfilePacket(embedded, peerID)
     }

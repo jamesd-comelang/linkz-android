@@ -187,6 +187,30 @@ internal fun buildGroupSenderAliases(
         if (byPubkey.isEmpty()) null else groupId.lowercase() to byPubkey
     }.toMap()
 
+/**
+ * Peer ID -> Nostr pubkey hex for every active member of every known
+ * group. Group transcript rows identify the sender by verified Nostr
+ * pubkey hex, so cached member photos/nicknames must also be keyed by
+ * that hex — including members who are not contacts, whose hex never
+ * appears in the mutual-favorites map. Blank roster pubkeys and
+ * unresolvable Noise keys are skipped.
+ */
+internal fun groupMemberNostrHexByPeerId(
+    groupRecords: Map<String, GroupRecord>,
+    peerIdForNoiseKeyHex: (String) -> String?
+): Map<String, String> {
+    val byPeerId = mutableMapOf<String, String>()
+    for (record in groupRecords.values) {
+        for (member in record.activeMembers()) {
+            val nostrHex = member.nostrPubkeyHex.trim().lowercase()
+            if (nostrHex.isEmpty()) continue
+            val peerId = peerIdForNoiseKeyHex(member.noiseKeyHex) ?: continue
+            byPeerId[peerId] = nostrHex
+        }
+    }
+    return byPeerId
+}
+
 internal fun resolveConversationDisplayName(
     fallbackName: String,
     connectedPeerID: String?,
