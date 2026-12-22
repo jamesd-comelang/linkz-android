@@ -72,6 +72,31 @@ class MomentsTest {
         assertFalse(Moments.canGrantKey(true, false, false, true))   // 仅聊天
     }
 
+    @Test fun blockedMutualFriendDeniedKey() {
+        // Block list is Noise-fingerprint keyed; request arrives by
+        // Nostr pubkey. Blocked mutual favorite must not get new key.
+        val requester = "d".repeat(64)
+        val noiseHex = "11".repeat(32)
+        val fingerprint = Moments.fingerprintHex(noiseHex)!!
+        assertTrue(Moments.isBlockedRequester(
+            requester, emptySet(), setOf(fingerprint), listOf(noiseHex)))
+        assertFalse(Moments.canGrantKey(
+            isMutualFriend = true,
+            isBlocked = Moments.isBlockedRequester(
+                requester, emptySet(), setOf(fingerprint), listOf(noiseHex)),
+            hideFromThem = false, chatOnly = false))
+        // Geohash pubkey block also denies, case-insensitive.
+        assertTrue(Moments.isBlockedRequester(
+            requester, setOf(requester.uppercase()), emptySet(), emptyList()))
+        // Unblocked friend with known noise key passes.
+        assertFalse(Moments.isBlockedRequester(
+            requester, emptySet(), setOf("e".repeat(64)), listOf(noiseHex)))
+        // Malformed noise key never matches.
+        assertFalse(Moments.isBlockedRequester(
+            requester, emptySet(), setOf(fingerprint), listOf("not-hex")))
+        assertNull(Moments.fingerprintHex("zz"))
+    }
+
     @Test fun mutualCommentVisibilityIsCryptographic() {
         // Dave and Anon both comment on Cruz's post, each under own key.
         // Cruz holds both keys; Dave holds only his own -> cannot read Anon's.

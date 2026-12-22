@@ -416,10 +416,39 @@ class MomentsManager private constructor(private val appContext: Context) {
         return false
     }
 
+    /**
+     * Block check for a requester known only by Nostr pubkey: geohash
+     * block set is pubkey-keyed; the main block list is Noise-fingerprint
+     * keyed, so resolve the requester's Noise keys from contacts and
+     * group rosters. A blocked mutual favorite must not be granted the
+     * new key after rotation. Any lookup failure = not blocked here,
+     * but mutual-friend + hide/chat-only checks still apply.
+     */
+    private fun isBlocked(requester: String): Boolean = try {
+        val dataManager = com.bitchat.android.ui.DataManager(appContext).apply {
+            loadBlockedUsers(); loadGeohashBlockedUsers()
+        }
+        val noiseKeys = mutableListOf<String>()
+        FavoritesPersistenceService.shared.getAllRelationships()
+            .filter { it.peerNostrPublicKey?.let { npub ->
+                ContactIdentityResolver.nostrPubkeyHex(npub) } == requester }
+            .forEach { noiseKeys.add(ContactIdentityResolver.noiseKeyHex(it.peerNoisePublicKey)) }
+        GroupKeyManager.getInstance(appContext).groupRecordsFlow.value.values
+            .forEach { record ->
+                record.members.filter { it.nostrPubkeyHex.equals(requester, true) }
+                    .forEach { noiseKeys.add(it.noiseKeyHex) }
+            }
+        Moments.isBlockedRequester(
+            requester, dataManager.geohashBlockedUsers,
+            dataManager.blockedUsers, noiseKeys)
+    } catch (e: Exception) {
+        Log.w(TAG, "block check failed: ${e.message}"); false
+    }
+
     private fun authorized(requester: String): Boolean = synchronized(lock) {
         Moments.canGrantKey(
             isMutualFriend = isMutualFriend(requester),
-            isBlocked = false, // block list is peerID-keyed; mutual check covers unfriended
+            isBlocked = isBlocked(requester),
             hideFromThem = requester in state.hideFrom,
             chatOnly = requester in state.chatOnly)
     }

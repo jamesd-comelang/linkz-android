@@ -180,6 +180,38 @@ object Moments {
                     hideFromThem: Boolean, chatOnly: Boolean): Boolean =
         isMutualFriend && !isBlocked && !hideFromThem && !chatOnly
 
+    /** Block-list fingerprint: SHA-256 of the Noise public key, hex. */
+    fun fingerprintHex(noiseKeyHex: String): String? {
+        val clean = noiseKeyHex.trim().lowercase()
+        if (clean.length != 64 || clean.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+            return null
+        }
+        val bytes = ByteArray(32) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Is this key requester blocked? The block list is keyed by Noise
+     * fingerprint (plus a Nostr-pubkey set for geohash blocks), while a
+     * Moments request arrives by Nostr pubkey — so the caller supplies
+     * every Noise key known for that pubkey (contacts/favorites, group
+     * rosters). Any match on either set = blocked, fail closed.
+     */
+    fun isBlockedRequester(requesterPubkeyHex: String,
+                           blockedPubkeyHexes: Set<String>,
+                           blockedFingerprints: Set<String>,
+                           requesterNoiseKeyHexes: Collection<String>): Boolean {
+        if (requesterPubkeyHex.lowercase() in
+            blockedPubkeyHexes.mapTo(HashSet()) { it.lowercase() }) return true
+        val blocked = blockedFingerprints.mapTo(HashSet()) { it.lowercase() }
+        return requesterNoiseKeyHexes.any { noiseHex ->
+            fingerprintHex(noiseHex)?.let { it in blocked } == true
+        }
+    }
+
     /** Calendar-month key period label, e.g. "2026-12". */
     fun periodLabel(year: Int, month: Int): String = "%04d-%02d".format(year, month)
 
