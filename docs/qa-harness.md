@@ -54,3 +54,40 @@ every CI via `testDebugUnitTest`.
 
 Manual round after this harness: install, open the group, open
 Moments, send one message — a smoke test, not the full script.
+
+## Scale tests (500 fake phones)
+
+`QaScaleTest` builds a full 500-member group per test (synthetic
+identities, same fake relay) and prints `[scale]` timings and wire
+sizes to the test log:
+
+- Cap: `GROUP_MAX_MEMBERS` is 500. Enforcement found by source
+  inspection: `GroupKeyManager.addMember` rejects a new member at
+  500 (re-adding a tombstone consumes no slot), but
+  `GroupKeyManager.createGroup` checks only the minimum invitee
+  count, and the receiver layer (`applyRosterDelta`) accepts an
+  owner-signed 501-member roster — the test proves the receiver
+  accepts it. Cap is owner-client politeness, not a protocol rule.
+- Roster delta at 500: remove 1, delta applies on sampled members,
+  roster hash matches the owner's. Wire sizes measured in-test:
+  delta ~0.8 KB, bundle ~0.6 KB, snapshot ~187 KB (full roster JSON).
+  A 187 KB snapshot DM may exceed some relays' event-size limits —
+  unverified against real relays, flagged for the S9 relay matrix.
+- Key rotation at 500: removed member cannot read the new epoch,
+  sampled members can. Fan-out measured in-test: 996 DMs
+  (bundle+snapshot × 498), ~93 MB of DM content per rotation in the
+  harness model (snapshot dominates). Real gift-wrap adds overhead.
+- Offline heal: 50 members offline through a rotation, reconnect
+  (delta replay heals roster, not key), pull heals all 50 to the
+  current key.
+- Broadcast: 1 message decrypts on all 500 phones.
+
+Runtime: ~80 s for the 5 scale tests standalone on a 1.5-CPU VM
+(group creation fan-out dominates, ~8 s per 500-group); CI runners
+should be faster. If it ever slows CI materially, move
+`QaScaleTest` to a nightly job rather than deleting it.
+
+Scale seams, on top of the list above: 500 fake phones prove logic,
+sizes, and lockout — not 500 real phones against real relays (rate
+limits, Tor latency, gift-wrap size limits, snapshot acceptance by
+relays all stay untested), and not succession order at scale (S6).
