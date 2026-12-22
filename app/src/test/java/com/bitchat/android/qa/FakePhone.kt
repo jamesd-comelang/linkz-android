@@ -395,6 +395,28 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
 
     fun hasGroupKey(version: Int): Boolean = version in groupKeys
 
+    /**
+     * Share identity strings across phones. A decoded 500-member
+     * snapshot gives every phone its own copy of all 1500 member hex
+     * strings (~100 MB retained across 500 phones, part of the CI
+     * OOM in run 51175015990); interning collapses them to one copy
+     * per identity. Values are unchanged — equality, hashing, and
+     * roster-hash inputs are identical.
+     */
+    private fun canonicalize(record: GroupRecord): GroupRecord = record.copy(
+        groupId = record.groupId.intern(),
+        ownerNoiseKeyHex = record.ownerNoiseKeyHex.intern(),
+        members = record.members.map { member ->
+            member.copy(
+                noiseKeyHex = member.noiseKeyHex.intern(),
+                nostrPubkeyHex = member.nostrPubkeyHex.intern(),
+                ed25519SigningKeyHex = member.ed25519SigningKeyHex.intern(),
+                nickname = member.nickname.intern()
+            )
+        },
+        removalCutoffs = record.removalCutoffs.mapKeys { it.key.intern() }
+    )
+
     // ================= relay receive =================
 
     fun onRelayEvent(event: RelayEvent) {
@@ -452,7 +474,7 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
                 log.add("bootstrap snapshot roster hash mismatch, dropped")
                 return
             }
-            groupRecord = record
+            groupRecord = canonicalize(record)
             watchGroup(record.groupId)
             log.add("bootstrap snapshot rev=${record.rosterRevision} accepted")
             return
@@ -468,7 +490,16 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
             else -> applyRosterDelta(local, event)
         }
         lastRosterOutcomeNeedsPull = outcome.needsPull
-        if (outcome.record != null) groupRecord = outcome.record
+        if (outcome.record != null) {
+            // Snapshot outcomes carry a freshly decoded full roster;
+            // delta outcomes share the existing (already canonical)
+            // member objects, so only snapshots need canonicalizing.
+            groupRecord = if (event.action == GroupControlEvent.ACTION_SNAPSHOT) {
+                canonicalize(outcome.record)
+            } else {
+                outcome.record
+            }
+        }
         log.add("control ${event.action} rev=${event.rosterRevision}: ${outcome.reason}")
     }
 

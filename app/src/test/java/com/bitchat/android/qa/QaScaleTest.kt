@@ -141,11 +141,13 @@ class QaScaleTest {
         }
 
         val delta = w.relay.events(GROUP_BROADCAST_KIND).last()
-        val dms = w.relay.events(DM_KIND)
-        val snapshotBytes = dms.filter { it.content.startsWith("{") }
-            .maxOf { it.content.toByteArray(Charsets.UTF_8).size }
-        val bundleBytes = dms.filter { it.content.startsWith(GROUP_BUNDLE_DM_PREFIX) }
-            .maxOf { it.content.toByteArray(Charsets.UTF_8).size }
+        // Snapshot DMs are deliver-and-drop in FakeRelay; wire sizes
+        // come from the recorded DM metadata, byte-exact.
+        val dms = w.relay.dmStats
+        val snapshotBytes = dms.filter { it.head.startsWith("{") }
+            .maxOf { it.bytes }
+        val bundleBytes = dms.filter { it.head.startsWith(GROUP_BUNDLE_DM_PREFIX) }
+            .maxOf { it.bytes }
         println("[scale] wire sizes at 500: delta=" +
             "${delta.content.toByteArray(Charsets.UTF_8).size}B " +
             "snapshot=${snapshotBytes}B bundle=${bundleBytes}B")
@@ -160,14 +162,14 @@ class QaScaleTest {
     fun keyRotationAt500LocksOutRemovedMember() {
         val w = World()
         val victim = w.phones[400]
-        val dmsBefore = w.relay.events(DM_KIND).size
+        val dmsBefore = w.relay.dmStats.size
         var fanOutBytes = 0L
         timed("rotation fan-out to 498 members") {
             w.owner.removeMember(victim)
-            fanOutBytes = w.relay.events(DM_KIND).drop(dmsBefore)
-                .sumOf { it.content.toByteArray(Charsets.UTF_8).size.toLong() }
+            fanOutBytes = w.relay.dmStats.drop(dmsBefore)
+                .sumOf { it.bytes.toLong() }
         }
-        println("[scale] rotation DM fan-out: ${w.relay.events(DM_KIND).size - dmsBefore} " +
+        println("[scale] rotation DM fan-out: ${w.relay.dmStats.size - dmsBefore} " +
             "DMs, $fanOutBytes bytes total")
 
         assertEquals(1, victim.currentKeyVersion)

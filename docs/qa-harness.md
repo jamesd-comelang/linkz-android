@@ -5,11 +5,20 @@ tests under `app/src/test/java/com/bitchat/android/qa/` simulate
 Cruz (owner), Dave, and Anon over an in-memory fake relay, running
 every CI via `testDebugUnitTest`.
 
-- `FakeRelay` — event store, subscription filters (kind, `#d`, `#p`),
-  live delivery to online phones, reconnect replay of broadcast
-  events. DM events for an offline phone are not retained: that
-  models the missed bundle/key DM push S3 pull recovery exists for.
-  `forget(id)` models a relay losing a stored event.
+- `FakeRelay` — subscription filters (kind, `#d`, `#p`), live
+  delivery to online phones, reconnect replay of broadcast events.
+  DM events are deliver-and-drop (never replayed): that models the
+  missed bundle/key DM push S3 pull recovery exists for, and keeps
+  retention bounded — a 500-member snapshot DM is ~187 KB and a
+  rotation fans out ~1000 of them, which OOM'd the CI test JVM when
+  every payload was stored (run 51175015990). The relay keeps only
+  per-DM metadata (content head + exact byte count) for wire-size
+  assertions, plus full copies of small DMs (friend/PoP/pull/bundle,
+  <= 8 K chars) so scenarios can redeliver a genuine DM.
+  `forget(id)` models a relay losing a stored broadcast event.
+  Likewise `FakePhone` interns member identity strings from decoded
+  snapshots, so 500 phones share one copy of each hex string instead
+  of retaining 500 decoded rosters' worth of duplicates.
 - `FakePhone` — synthetic identity (Nostr pubkey, Noise X25519,
   Ed25519 signing; generated per run) plus group / Moments /
   friend-exchange state. Protocol decisions call production code:
