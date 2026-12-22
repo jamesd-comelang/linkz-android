@@ -19,7 +19,20 @@ data class FavoriteRelationship(
     val isFavorite: Boolean,              // We favorited them
     val theyFavoritedUs: Boolean,         // They favorited us
     val favoritedAt: Date,
-    val lastUpdated: Date
+    val lastUpdated: Date,
+    /**
+     * Peer's Ed25519 signing public key, lowercase hex (S5
+     * fromSigningKey binding, PoP-verified at exchange). Empty when
+     * unknown — contact made before S5 or by an old build. Group
+     * roster entries fill their signing key from here.
+     */
+    val peerSigningKeyHex: String = "",
+    /**
+     * True once the peer answered an X25519 identity PoP challenge
+     * (S5): they hold the Noise private key behind the binding.
+     * False for legacy contacts never challenged.
+     */
+    val peerNoiseVerified: Boolean = false
 ) {
     val isMutual: Boolean get() = isFavorite && theyFavoritedUs
 
@@ -193,6 +206,44 @@ class FavoritesPersistenceService private constructor(private val context: Conte
         }
     }
 
+
+    /**
+     * Store a peer's PoP-verified Ed25519 signing public key (S5),
+     * indexed by Noise key. Callers must verify the proof first — this
+     * only persists. Blank/malformed keys are ignored, never stored,
+     * so a bad payload cannot erase a known key.
+     */
+    fun updateSigningKey(noisePublicKey: ByteArray, signingKeyHex: String) {
+        val normalized = signingKeyHex.trim().lowercase()
+        if (!normalized.matches(Regex("^[0-9a-f]{64}$"))) return
+        val keyHex = ContactIdentityResolver.noiseKeyHex(noisePublicKey)
+        val existing = favorites[keyHex]
+        favorites[keyHex] = existing?.copy(
+            peerSigningKeyHex = normalized,
+            lastUpdated = Date()
+        ) ?: FavoriteRelationship(
+            peerNoisePublicKey = noisePublicKey,
+            peerNostrPublicKey = null,
+            peerNickname = "Unknown",
+            isFavorite = false,
+            theyFavoritedUs = false,
+            favoritedAt = Date(),
+            lastUpdated = Date(),
+            peerSigningKeyHex = normalized
+        )
+        saveFavorites()
+        notifyChanged(keyHex)
+    }
+
+    /** Mark a peer's Noise-key possession as PoP-verified (S5). */
+    fun markNoiseVerified(noisePublicKey: ByteArray) {
+        val keyHex = ContactIdentityResolver.noiseKeyHex(noisePublicKey)
+        val existing = favorites[keyHex] ?: return
+        if (existing.peerNoiseVerified) return
+        favorites[keyHex] = existing.copy(peerNoiseVerified = true, lastUpdated = Date())
+        saveFavorites()
+        notifyChanged(keyHex)
+    }
 
     /** Resolve Nostr pubkey via current peerID mapping or stored Noise identity. */
     fun findNostrPubkeyForPeerID(peerID: String): String? {
@@ -378,7 +429,10 @@ private data class FavoriteRelationshipData(
     val isFavorite: Boolean,
     val theyFavoritedUs: Boolean,
     val favoritedAt: Long,
-    val lastUpdated: Long
+    val lastUpdated: Long,
+    // S5 signing key; absent in rows written before S5 (decodes null).
+    val peerSigningKeyHex: String? = null,
+    val peerNoiseVerified: Boolean? = null
 ) {
     companion object {
         fun fromFavoriteRelationship(relationship: FavoriteRelationship): FavoriteRelationshipData {
@@ -389,7 +443,9 @@ private data class FavoriteRelationshipData(
                 isFavorite = relationship.isFavorite,
                 theyFavoritedUs = relationship.theyFavoritedUs,
                 favoritedAt = relationship.favoritedAt.time,
-                lastUpdated = relationship.lastUpdated.time
+                lastUpdated = relationship.lastUpdated.time,
+                peerSigningKeyHex = relationship.peerSigningKeyHex,
+                peerNoiseVerified = relationship.peerNoiseVerified
             )
         }
     }
@@ -403,7 +459,9 @@ private data class FavoriteRelationshipData(
             isFavorite = isFavorite,
             theyFavoritedUs = theyFavoritedUs,
             favoritedAt = Date(favoritedAt),
-            lastUpdated = Date(lastUpdated)
+            lastUpdated = Date(lastUpdated),
+            peerSigningKeyHex = peerSigningKeyHex ?: "",
+            peerNoiseVerified = peerNoiseVerified ?: false
         )
     }
 }

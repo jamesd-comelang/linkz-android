@@ -315,8 +315,9 @@ data class GroupControlEvent(
          * [GroupAliasPayload] JSON. Unlike every other action this one
          * is sent by the member themself, not the owner, and receivers
          * authenticate it like a group message (Nostr signature +
-         * roster match + group-key envelope), because invitee roster
-         * entries carry no Ed25519 signing key yet. It does not change
+         * roster match + group-key envelope), plus — since S5 — the
+         * member's Ed25519 signature when their roster entry carries
+         * the PoP-verified signing key. It does not change
          * the roster, so rosterRevision/controlSequence carry the
          * sender's current values and previous/resulting hash are both
          * current.

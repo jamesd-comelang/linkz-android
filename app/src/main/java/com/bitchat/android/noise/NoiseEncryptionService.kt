@@ -132,6 +132,34 @@ class NoiseEncryptionService(private val context: Context) {
     }
     
     /**
+     * X25519 agreement between our Noise static private key and a peer
+     * [publicKey] (32 bytes), for the S5 identity proof of possession.
+     * The private key never leaves this service. Null on a malformed
+     * key or an all-zero shared secret (small-order peer key).
+     */
+    fun x25519SharedSecretWith(publicKey: ByteArray): ByteArray? {
+        if (publicKey.size != 32) return null
+        return try {
+            val agreement = org.bouncycastle.crypto.agreement.X25519Agreement()
+            agreement.init(
+                org.bouncycastle.crypto.params.X25519PrivateKeyParameters(
+                    staticIdentityPrivateKey, 0
+                )
+            )
+            val secret = ByteArray(agreement.agreementSize)
+            agreement.calculateAgreement(
+                org.bouncycastle.crypto.params.X25519PublicKeyParameters(publicKey, 0),
+                secret,
+                0
+            )
+            if (secret.all { it == 0.toByte() }) null else secret
+        } catch (e: Exception) {
+            Log.e(TAG, "Noise X25519 agreement failed: ${e.message}")
+            null
+        }
+    }
+
+    /**
      * Get our identity fingerprint (SHA-256 hash of static public key)
      */
     fun getIdentityFingerprint(): String {

@@ -19,9 +19,10 @@ import java.util.Date
  * group. It rides [GroupControlEvent.ACTION_ALIAS] authenticated the
  * same way a group message is — Nostr event signature matched to an
  * ACTIVE roster entry plus the group-key envelope with the sender as
- * AAD — because invitee roster entries carry no Ed25519 signing key
- * yet (the fromSigningKey binding is still open), so a member
- * signature could not be verified by receivers. Aliases are display
+ * AAD. Since S5 the event is also Ed25519-signed by the member;
+ * receivers require that signature when the sender's roster entry
+ * carries the PoP-verified signing key, and keep message-style
+ * authentication for legacy entries without one. Aliases are display
  * only and live in a local per-group store, never in the
  * owner-authoritative roster.
  *
