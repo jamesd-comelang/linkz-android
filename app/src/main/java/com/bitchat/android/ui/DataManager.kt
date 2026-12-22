@@ -399,7 +399,16 @@ class DataManager(private val context: Context) {
     fun loadFriendRequests(): List<FriendRequest> {
         val json = prefs.getString("friend_requests", null) ?: return emptyList()
         return try {
-            gson.fromJson(json, Array<FriendRequest>::class.java)?.toList() ?: emptyList()
+            // Rows written before S5 have no remoteSigningKeyHex and
+            // decode it as null despite the Kotlin default; normalize.
+            gson.fromJson(json, Array<FriendRequest>::class.java)?.toList()
+                ?.map { request ->
+                    if (request.remoteSigningKeyHex == null) {
+                        request.copy(remoteSigningKeyHex = "")
+                    } else {
+                        request
+                    }
+                } ?: emptyList()
         } catch (_: Exception) {
             emptyList()
         }

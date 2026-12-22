@@ -416,6 +416,20 @@ class GroupKeyManager private constructor(
         }
     }
 
+    /**
+     * A contact's PoP-verified Ed25519 signing key hex (S5), or ""
+     * when unknown (contact made before S5 / old build). Roster
+     * entries carry it so member control actions can be verified.
+     */
+    private fun contactSigningKeyHex(noiseKeyHex: String): String {
+        return try {
+            FavoritesPersistenceService.shared.getFavoriteStatus(noiseKeyHex)
+                ?.peerSigningKeyHex?.lowercase() ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun contactNickname(noiseKeyHex: String): String? {
         return try {
             FavoritesPersistenceService.shared.getFavoriteStatus(noiseKeyHex)?.peerNickname
@@ -820,10 +834,11 @@ class GroupKeyManager private constructor(
             ?: return false
         // ownerIdentity stays the group owner (the field names the
         // group, as on the icon event); the envelope AAD sender is
-        // this member, which is how receivers authenticate the alias.
-        // No Ed25519 signature: invitee roster entries carry no
-        // signing key for receivers to verify against yet.
-        val event = GroupControlEvent(
+        // this member. S5: the event is also Ed25519-signed with this
+        // member's signing key; receivers whose roster entry for us
+        // carries the key require the signature, legacy entries keep
+        // message-style authentication.
+        val unsignedEvent = GroupControlEvent(
             action = GroupControlEvent.ACTION_ALIAS,
             groupId = record.groupId,
             ownerEpoch = 1,
@@ -836,6 +851,8 @@ class GroupKeyManager private constructor(
             protocolVersion = GROUP_PROTOCOL_VERSION,
             deltaJson = GroupControlPayloadCodec.encodeAlias(payload)
         )
+        val event = unsignedEvent.withSignature { data -> encryptionService.signData(data) }
+            ?: unsignedEvent
         val sender = GroupMessageSender.getInstance(appContext as Application)
         val posted = sender.postControlEvent(event, senderNoiseKeyHex = ownNoise)
         Log.d(TAG, "alias send: ${record.groupId.take(16)}… v${payload.version} posted=$posted")
@@ -917,13 +934,13 @@ class GroupKeyManager private constructor(
                 Log.w(TAG, "createGroup: invitee ${invitee.take(8)}… has no Nostr pubkey")
                 return null
             }
-            // Ed25519 signing key unknown until the fromSigningKey binding
-            // exists (still [his call], S5). Empty means unknown; S1 never
-            // verifies a signature against a member key.
+            // S5: signing key from the PoP-verified friend exchange;
+            // empty when the contact predates it (legacy member —
+            // their alias events keep message-style authentication).
             members += GroupMember(
                 noiseKeyHex = invitee,
                 nostrPubkeyHex = inviteeNostr,
-                ed25519SigningKeyHex = "",
+                ed25519SigningKeyHex = contactSigningKeyHex(invitee),
                 role = GroupRole.MEMBER,
                 status = GroupMemberStatus.ACTIVE,
                 joinedAt = now,
@@ -1150,15 +1167,18 @@ class GroupKeyManager private constructor(
             existing.copy(
                 status = GroupMemberStatus.ACTIVE,
                 joinedAt = System.currentTimeMillis(),
-                nostrPubkeyHex = contactNostr
+                nostrPubkeyHex = contactNostr,
+                // Refresh the signing key from the contact record when
+                // known (S5); keep the tombstone's when it is not.
+                ed25519SigningKeyHex = contactSigningKeyHex(contact)
+                    .ifBlank { existing.ed25519SigningKeyHex }
             )
         } else {
             GroupMember(
                 noiseKeyHex = contact,
                 nostrPubkeyHex = contactNostr,
-                // Ed25519 signing key unknown until the fromSigningKey binding
-                // exists (still [his call], S5). Empty means unknown.
-                ed25519SigningKeyHex = "",
+                // S5: PoP-verified contact signing key; empty = legacy.
+                ed25519SigningKeyHex = contactSigningKeyHex(contact),
                 role = GroupRole.MEMBER,
                 status = GroupMemberStatus.ACTIVE,
                 joinedAt = System.currentTimeMillis(),

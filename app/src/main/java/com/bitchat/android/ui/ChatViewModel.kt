@@ -6,7 +6,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.favorites.FavoritesChangeListener
+import com.bitchat.android.model.IdentityChallengeRegistry
+import com.bitchat.android.model.IdentityPopChallengePayload
+import com.bitchat.android.model.IdentityPopCodec
+import com.bitchat.android.model.IdentityProof
+import com.bitchat.android.model.IdentityTuple
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -1874,6 +1880,43 @@ class ChatViewModel(
 
     enum class SendFriendRequestResult { SENT, INVALID_CODE, SELF_CODE, NO_IDENTITY }
 
+    // S5 identity PoP signing. Lazy: constructing the service touches
+    // encrypted prefs; keys are the same persisted pair the group
+    // owner signatures use.
+    private val identityEncryptionService by lazy {
+        EncryptionService(getApplication<Application>().applicationContext)
+    }
+
+    /**
+     * Own (signingKeyHex, popSignatureHex) for a friend-exchange
+     * payload, or ("", "") when the signing key is unavailable — the
+     * payload then looks like an old build's and the peer stores no
+     * signing key for us (legacy path, never a forged binding).
+     */
+    private fun ownIdentityProof(
+        requestId: String,
+        nostrPubkeyHex: String,
+        noiseKeyHex: String,
+        createdAtMs: Long
+    ): Pair<String, String> {
+        val signingKeyHex = try {
+            identityEncryptionService.getSigningPublicKey()
+                ?.joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        } ?: return "" to ""
+        val tuple = IdentityTuple(
+            requestId = requestId,
+            nostrPubkeyHex = nostrPubkeyHex.lowercase(),
+            noiseKeyHex = noiseKeyHex.lowercase(),
+            signingKeyHex = signingKeyHex.lowercase()
+        )
+        val signature = IdentityProof.signEd25519Proof(tuple, createdAtMs) { data ->
+            identityEncryptionService.signData(data)
+        } ?: return "" to ""
+        return tuple.signingKeyHex to signature
+    }
+
     /**
      * Send a friend request to a one-time invite code. The invite npub can
      * carry only a request — it never becomes a DM channel — and the code
@@ -1896,13 +1939,19 @@ class ChatViewModel(
             null
         } ?: return SendFriendRequestResult.NO_IDENTITY
         val requestId = java.util.UUID.randomUUID().toString()
+        val createdAtMs = System.currentTimeMillis()
+        val (mySigningKeyHex, popSignatureHex) = ownIdentityProof(
+            requestId, myIdentity.publicKeyHex, myNoiseKeyHex, createdAtMs
+        )
         val payload = FriendRequestPayload(
             requestId = requestId,
             fromPubkeyHex = myIdentity.publicKeyHex.lowercase(),
             fromNickname = state.getNicknameValue().orEmpty(),
             fromNoiseKeyHex = myNoiseKeyHex.lowercase(),
             greeting = greeting.trim(),
-            createdAtMs = System.currentTimeMillis()
+            createdAtMs = createdAtMs,
+            fromSigningKeyHex = mySigningKeyHex,
+            popSignatureHex = popSignatureHex
         )
         NostrTransport.getInstance(getApplication()).sendFriendRequest(
             inviteHex,
@@ -1950,17 +1999,43 @@ class ChatViewModel(
         FavoritesPersistenceService.shared.updateFavoriteStatus(noiseKeyBytes, match.remoteNickname, true)
         FavoritesPersistenceService.shared.updatePeerFavoritedUs(noiseKeyBytes, true)
         FavoritesPersistenceService.shared.updateNostrPublicKey(noiseKeyBytes, match.remotePubkeyHex.lowercase())
+        // S5: the requester's signing key was PoP-verified when the
+        // request was recorded; persist it for group roster entries.
+        val remoteSigningKeyHex = match.remoteSigningKeyHex ?: ""
+        if (remoteSigningKeyHex.isNotBlank()) {
+            FavoritesPersistenceService.shared.updateSigningKey(noiseKeyBytes, remoteSigningKeyHex)
+        }
+        val acceptCreatedAtMs = System.currentTimeMillis()
+        val (mySigningKeyHex, popSignatureHex) = ownIdentityProof(
+            requestId, myIdentity.publicKeyHex, myNoiseKeyHex, acceptCreatedAtMs
+        )
         val accept = FriendAcceptPayload(
             requestId = requestId,
             fromPubkeyHex = myIdentity.publicKeyHex.lowercase(),
             fromNickname = state.getNicknameValue().orEmpty(),
             fromNoiseKeyHex = myNoiseKeyHex.lowercase(),
-            createdAtMs = System.currentTimeMillis()
+            createdAtMs = acceptCreatedAtMs,
+            fromSigningKeyHex = mySigningKeyHex,
+            popSignatureHex = popSignatureHex
         )
         NostrTransport.getInstance(getApplication()).sendFriendAccept(
             match.remotePubkeyHex,
             FriendRequestProtocol.encodeAccept(accept)
         )
+        // S5: challenge the requester to prove Noise-key possession.
+        // The response lands in the DM handler, which verifies it
+        // against the shared single-use registry.
+        if (remoteSigningKeyHex.isNotBlank()) {
+            issueIdentityPopChallenge(
+                tuple = IdentityTuple(
+                    requestId = requestId,
+                    nostrPubkeyHex = match.remotePubkeyHex.lowercase(),
+                    noiseKeyHex = match.remoteNoiseKeyHex.lowercase(),
+                    signingKeyHex = remoteSigningKeyHex.lowercase()
+                ),
+                recipientPubkeyHex = match.remotePubkeyHex.lowercase()
+            )
+        }
         val updated = current.map {
             if (it.requestId == requestId) it.copy(status = FriendRequestStatus.ACCEPTED) else it
         }
@@ -1988,6 +2063,37 @@ class ChatViewModel(
                 )
             }
         }
+    }
+
+    /** Issue an X25519 identity PoP challenge (S5); see DM handler twin. */
+    private fun issueIdentityPopChallenge(tuple: IdentityTuple, recipientPubkeyHex: String) {
+        val (ephemeralPrivate, ephemeralPublic) =
+            identityEncryptionService.generateEphemeralX25519KeyPair() ?: return
+        val claimantNoiseKey = com.bitchat.android.services.ContactIdentityResolver
+            .bytesFromHex(tuple.noiseKeyHex) ?: return
+        val sharedSecret = identityEncryptionService
+            .x25519SharedSecret(ephemeralPrivate, claimantNoiseKey) ?: return
+        val nonceHex = IdentityProof.newChallengeNonceHex()
+        val ephemeralPublicHex = ephemeralPublic.joinToString("") { "%02x".format(it) }
+        if (!IdentityChallengeRegistry.verifier.register(
+                tuple, nonceHex, ephemeralPublicHex, sharedSecret
+            )
+        ) {
+            return
+        }
+        NostrTransport.getInstance(getApplication()).sendIdentityPop(
+            recipientPubkeyHex,
+            IdentityPopCodec.encodeChallenge(
+                IdentityPopChallengePayload(
+                    requestId = tuple.requestId,
+                    nostrPubkeyHex = tuple.nostrPubkeyHex,
+                    noiseKeyHex = tuple.noiseKeyHex,
+                    signingKeyHex = tuple.signingKeyHex,
+                    nonceHex = nonceHex,
+                    ephemeralPublicKeyHex = ephemeralPublicHex
+                )
+            )
+        )
     }
 
     /** Decline is local only — WeChat sends no notification when a request is ignored. */

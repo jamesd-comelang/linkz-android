@@ -48,8 +48,11 @@ import java.util.concurrent.ConcurrentHashMap
  * group, set its notice, or set its icon. Alias is sent by the
  * member themself and authenticated like a group message (Nostr
  * signature + ACTIVE roster match + group-key envelope with the
- * member as AAD), because invitee roster entries carry no Ed25519
- * signing key to verify against yet. Ordering/monotonicity is
+ * member as AAD). Since S5, when the sender's roster entry carries
+ * their PoP-verified Ed25519 signing key the alias event must also
+ * carry a valid member signature — fail closed on mismatch; legacy
+ * entries with no signing key keep message-style authentication.
+ * Ordering/monotonicity is
  * enforced by the stores (control sequence for rename/notice, alias
  * version per member).
  *
@@ -382,8 +385,16 @@ class GroupMessageHandler(
                 }
             }
             GroupControlEvent.ACTION_ALIAS -> {
-                // Authenticated like a group message (see class doc):
-                // no Ed25519 check, invitee signing keys are unknown.
+                // S5: when the sender's roster entry carries a signing
+                // key, the member signature is required — an unsigned
+                // or forged alias from a known-key member is dropped.
+                // Legacy entries (empty key) keep message-style auth.
+                if (sender.ed25519SigningKeyHex.isNotBlank() &&
+                    !control.verifySignature(sender.ed25519SigningKeyHex, verifySignature)
+                ) {
+                    Log.w(TAG, "dropping alias event: member signature invalid for ${groupId.take(16)}…")
+                    return
+                }
                 val payload: GroupAliasPayload =
                     GroupControlPayloadCodec.decodeAlias(control.deltaJson) ?: run {
                         Log.d(TAG, "dropping alias event: malformed payload")

@@ -461,6 +461,64 @@ open class EncryptionService(private val context: Context) {
         }
     }
     
+    // MARK: - X25519 identity proof of possession (S5)
+
+    /**
+     * Fresh ephemeral X25519 keypair `(private, public)` for an identity
+     * PoP challenge (plan §1.1). The private half is used once to compute
+     * the expected shared secret, then dropped by the caller.
+     */
+    fun generateEphemeralX25519KeyPair(): Pair<ByteArray, ByteArray>? {
+        return try {
+            val keyGen = org.bouncycastle.crypto.generators.X25519KeyPairGenerator()
+            keyGen.init(
+                org.bouncycastle.crypto.params.X25519KeyGenerationParameters(SecureRandom())
+            )
+            val keyPair = keyGen.generateKeyPair()
+            val privateKey =
+                (keyPair.private as org.bouncycastle.crypto.params.X25519PrivateKeyParameters).encoded
+            val publicKey =
+                (keyPair.public as org.bouncycastle.crypto.params.X25519PublicKeyParameters).encoded
+            Pair(privateKey, publicKey)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to generate ephemeral X25519 key pair: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * X25519 agreement between an ephemeral [privateKey] and a peer
+     * [publicKey] (both 32 bytes). Null on malformed keys or an
+     * all-zero shared secret (small-order peer key — fail closed).
+     */
+    fun x25519SharedSecret(privateKey: ByteArray, publicKey: ByteArray): ByteArray? {
+        if (privateKey.size != 32 || publicKey.size != 32) return null
+        return try {
+            val agreement = org.bouncycastle.crypto.agreement.X25519Agreement()
+            agreement.init(
+                org.bouncycastle.crypto.params.X25519PrivateKeyParameters(privateKey, 0)
+            )
+            val secret = ByteArray(agreement.agreementSize)
+            agreement.calculateAgreement(
+                org.bouncycastle.crypto.params.X25519PublicKeyParameters(publicKey, 0),
+                secret,
+                0
+            )
+            if (secret.all { it == 0.toByte() }) null else secret
+        } catch (e: Exception) {
+            Log.e(TAG, "X25519 agreement failed: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Claimant side of the identity PoP: ECDH between our Noise static
+     * private key and the verifier's ephemeral [publicKey]. Proves
+     * possession of the Noise private key without exposing it.
+     */
+    fun noiseX25519SharedSecret(publicKey: ByteArray): ByteArray? =
+        noiseService.x25519SharedSecretWith(publicKey)
+
     // MARK: - Private Key Management
     
     /**

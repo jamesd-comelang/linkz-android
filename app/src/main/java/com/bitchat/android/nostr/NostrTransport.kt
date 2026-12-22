@@ -256,6 +256,16 @@ class NostrTransport(
         }
     }
 
+    /**
+     * Send an S5 identity PoP challenge/response: same plain-rumor
+     * gift-wrap shape as [sendFriendAccept]. Old builds drop the
+     * unknown prefix in their DM handler (never rendered there either:
+     * non-bitchat1: content is discarded).
+     */
+    fun sendIdentityPop(recipientPubkeyHex: String, content: String) {
+        sendFriendAccept(recipientPubkeyHex, content)
+    }
+
     fun sendReadReceipt(receipt: ReadReceipt, to: String) {
         // Enqueue and process with throttling to avoid relay rate limits
         readQueue.offer(QueuedRead(receipt, to))

@@ -6,7 +6,16 @@ import com.bitchat.android.favorites.FavoriteControlMessage
 import com.bitchat.android.favorites.FavoritesPersistenceService
 import com.bitchat.android.model.BitchatFilePacket
 import com.bitchat.android.model.BitchatMessage
+import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.model.DeliveryStatus
+import com.bitchat.android.model.IDENTITY_POP_CHALLENGE_PREFIX
+import com.bitchat.android.model.IDENTITY_POP_RESPONSE_PREFIX
+import com.bitchat.android.model.IdentityChallengeRegistry
+import com.bitchat.android.model.IdentityPopChallengePayload
+import com.bitchat.android.model.IdentityPopCodec
+import com.bitchat.android.model.IdentityPopResponsePayload
+import com.bitchat.android.model.IdentityProof
+import com.bitchat.android.model.IdentityTuple
 import com.bitchat.android.model.NoisePayload
 import com.bitchat.android.model.NoisePayloadType
 import com.bitchat.android.model.PrivateMessagePacket
@@ -42,6 +51,44 @@ class NostrDirectMessageHandler(
     companion object { private const val TAG = "NostrDirectMessageHandler" }
 
     private val seenStore by lazy(seenStoreProvider)
+
+    // S5 identity PoP verification (Ed25519). Lazy: constructing the
+    // service touches encrypted prefs.
+    private val encryptionService by lazy { EncryptionService(application.applicationContext) }
+
+    /**
+     * S5: verify the Ed25519 proof of possession for a friend-exchange
+     * payload. Returns the verified signing key hex, "" for a legacy
+     * payload with no signing key (old build — contact has no known
+     * signing key), or null when a signing key is advertised but the
+     * proof is missing/invalid — the caller drops the payload, fail
+     * closed, so a forged binding is never stored.
+     */
+    private fun verifiedSigningKeyOrNull(
+        requestId: String,
+        fromPubkeyHex: String,
+        fromNoiseKeyHex: String,
+        fromSigningKeyHex: String,
+        popSignatureHex: String,
+        createdAtMs: Long
+    ): String? {
+        if (fromSigningKeyHex.isBlank()) return ""
+        val tuple = IdentityTuple(
+            requestId = requestId,
+            nostrPubkeyHex = fromPubkeyHex.lowercase(),
+            noiseKeyHex = fromNoiseKeyHex.lowercase(),
+            signingKeyHex = fromSigningKeyHex.lowercase()
+        )
+        val ok = IdentityProof.verifyEd25519Proof(
+            tuple = tuple,
+            createdAtMs = createdAtMs,
+            signatureHex = popSignatureHex,
+            verifier = { sig, data, key ->
+                encryptionService.verifyEd25519Signature(sig, data, key)
+            }
+        )
+        return if (ok) tuple.signingKeyHex else null
+    }
 
     // Reassembly for chunked private media arriving over Nostr (one
     // transferId per send; keyed by the random UUID, so concurrent sends
@@ -96,6 +143,15 @@ class NostrDirectMessageHandler(
                 // use the invite, so it must not consume it.
                 if (content.startsWith(FriendRequestProtocol.REQUEST_PREFIX)) {
                     handleFriendRequestAtMainIdentity(content, senderPubkey)
+                    return@launch
+                }
+                // S5 identity PoP challenge/response: hidden DM, never rendered.
+                if (content.startsWith(IDENTITY_POP_CHALLENGE_PREFIX)) {
+                    handleIdentityPopChallenge(content, senderPubkey, identity)
+                    return@launch
+                }
+                if (content.startsWith(IDENTITY_POP_RESPONSE_PREFIX)) {
+                    handleIdentityPopResponse(content, senderPubkey)
                     return@launch
                 }
                 if (!content.startsWith("bitchat1:")) return@launch
@@ -174,8 +230,15 @@ class NostrDirectMessageHandler(
                 // The rumor's sender must match the request's claimed identity.
                 if (payload.fromPubkeyHex.lowercase() != senderPubkey) return@launch
                 if (payload.fromNoiseKeyHex.isBlank()) return@launch
+                val signingKey = verifiedSigningKeyOrNull(
+                    payload.requestId, payload.fromPubkeyHex, payload.fromNoiseKeyHex,
+                    payload.fromSigningKeyHex, payload.popSignatureHex, payload.createdAtMs
+                ) ?: run {
+                    Log.w(TAG, "dropping friend request: identity PoP invalid")
+                    return@launch
+                }
 
-                recordIncomingRequest(payload)
+                recordIncomingRequest(payload, signingKey)
             } catch (e: Exception) {
                 Log.e(TAG, "onInviteGiftWrap error: ${e.message}")
             }
@@ -184,6 +247,7 @@ class NostrDirectMessageHandler(
 
     private fun recordIncomingRequest(
         payload: FriendRequestPayload,
+        verifiedSigningKeyHex: String,
         consumeInvite: Boolean = true
     ) {
         val current = AppStateStore.friendRequests.value
@@ -198,6 +262,7 @@ class NostrDirectMessageHandler(
             remotePubkeyHex = payload.fromPubkeyHex.lowercase(),
             remoteNickname = payload.fromNickname,
             remoteNoiseKeyHex = payload.fromNoiseKeyHex.lowercase(),
+            remoteSigningKeyHex = verifiedSigningKeyHex,
             greeting = payload.greeting,
             createdAtMs = payload.createdAtMs,
             direction = FriendRequestDirection.INCOMING,
@@ -227,13 +292,27 @@ class NostrDirectMessageHandler(
         val payload = FriendRequestProtocol.decodeRequest(content) ?: return
         if (payload.fromPubkeyHex.lowercase() != senderPubkey) return
         if (payload.fromNoiseKeyHex.isBlank()) return
-        recordIncomingRequest(payload, consumeInvite = false)
+        val signingKey = verifiedSigningKeyOrNull(
+            payload.requestId, payload.fromPubkeyHex, payload.fromNoiseKeyHex,
+            payload.fromSigningKeyHex, payload.popSignatureHex, payload.createdAtMs
+        ) ?: run {
+            Log.w(TAG, "dropping friend request: identity PoP invalid")
+            return
+        }
+        recordIncomingRequest(payload, signingKey, consumeInvite = false)
     }
 
     private suspend fun handleFriendAccept(content: String, senderPubkey: String) {
         val payload = FriendRequestProtocol.decodeAccept(content) ?: return
         if (payload.fromPubkeyHex.lowercase() != senderPubkey) return
         val noiseKeyBytes = ContactIdentityResolver.bytesFromHex(payload.fromNoiseKeyHex) ?: return
+        val signingKey = verifiedSigningKeyOrNull(
+            payload.requestId, payload.fromPubkeyHex, payload.fromNoiseKeyHex,
+            payload.fromSigningKeyHex, payload.popSignatureHex, payload.createdAtMs
+        ) ?: run {
+            Log.w(TAG, "dropping friend accept: identity PoP invalid")
+            return
+        }
 
         val current = AppStateStore.friendRequests.value
         // Match by requestId only: the outgoing row stores the invite npub,
@@ -249,7 +328,8 @@ class NostrDirectMessageHandler(
                 status = FriendRequestStatus.ACCEPTED,
                 remotePubkeyHex = payload.fromPubkeyHex.lowercase(),
                 remoteNickname = payload.fromNickname,
-                remoteNoiseKeyHex = payload.fromNoiseKeyHex.lowercase()
+                remoteNoiseKeyHex = payload.fromNoiseKeyHex.lowercase(),
+                remoteSigningKeyHex = signingKey
             ) else it
         }
         AppStateStore.setFriendRequests(updated)
@@ -260,6 +340,22 @@ class NostrDirectMessageHandler(
         FavoritesPersistenceService.shared.updateFavoriteStatus(noiseKeyBytes, payload.fromNickname, true)
         FavoritesPersistenceService.shared.updatePeerFavoritedUs(noiseKeyBytes, true)
         FavoritesPersistenceService.shared.updateNostrPublicKey(noiseKeyBytes, payload.fromPubkeyHex.lowercase())
+        if (signingKey.isNotBlank()) {
+            FavoritesPersistenceService.shared.updateSigningKey(noiseKeyBytes, signingKey)
+        }
+
+        // S5: challenge the accepter to prove Noise-key possession.
+        if (signingKey.isNotBlank()) {
+            issueIdentityPopChallenge(
+                tuple = IdentityTuple(
+                    requestId = payload.requestId,
+                    nostrPubkeyHex = payload.fromPubkeyHex.lowercase(),
+                    noiseKeyHex = payload.fromNoiseKeyHex.lowercase(),
+                    signingKeyHex = signingKey
+                ),
+                recipientPubkeyHex = payload.fromPubkeyHex.lowercase()
+            )
+        }
 
         val conversationID = ContactDirectory.canonicalConversationId(
             ContactIdentityResolver.contactConversationIdForNoiseKey(noiseKeyBytes)
@@ -280,6 +376,103 @@ class NostrDirectMessageHandler(
                 origin = PrivateMessageOrigin.NOSTR
             )
         }
+    }
+
+    /**
+     * Issue an X25519 identity PoP challenge to a new friend (S5):
+     * ephemeral keypair + fresh nonce, expected secret registered
+     * single-use, challenge sent by hidden DM. The ephemeral private
+     * key is dropped after computing the expected secret.
+     */
+    private fun issueIdentityPopChallenge(tuple: IdentityTuple, recipientPubkeyHex: String) {
+        val (ephemeralPrivate, ephemeralPublic) =
+            encryptionService.generateEphemeralX25519KeyPair() ?: return
+        val claimantNoiseKey = ContactIdentityResolver.bytesFromHex(tuple.noiseKeyHex) ?: return
+        val sharedSecret = encryptionService.x25519SharedSecret(ephemeralPrivate, claimantNoiseKey)
+            ?: return
+        val nonceHex = IdentityProof.newChallengeNonceHex()
+        val ephemeralPublicHex = ephemeralPublic.joinToString("") { "%02x".format(it) }
+        if (!IdentityChallengeRegistry.verifier.register(
+                tuple, nonceHex, ephemeralPublicHex, sharedSecret
+            )
+        ) {
+            return
+        }
+        NostrTransport.getInstance(application).sendIdentityPop(
+            recipientPubkeyHex,
+            IdentityPopCodec.encodeChallenge(
+                IdentityPopChallengePayload(
+                    requestId = tuple.requestId,
+                    nostrPubkeyHex = tuple.nostrPubkeyHex,
+                    noiseKeyHex = tuple.noiseKeyHex,
+                    signingKeyHex = tuple.signingKeyHex,
+                    nonceHex = nonceHex,
+                    ephemeralPublicKeyHex = ephemeralPublicHex
+                )
+            )
+        )
+        Log.d(TAG, "identity PoP challenge issued for request ${tuple.requestId.take(8)}…")
+    }
+
+    /**
+     * Answer an identity PoP challenge — only when the tuple is
+     * exactly our own identity (Nostr + Noise + signing keys). A
+     * challenge naming anyone else is dropped silently: answering it
+     * would prove nothing and could be used as a DH oracle.
+     */
+    private fun handleIdentityPopChallenge(
+        content: String,
+        senderPubkey: String,
+        identity: NostrIdentity
+    ) {
+        val payload = IdentityPopCodec.decodeChallenge(content) ?: return
+        val ownNoiseHex = encryptionService.getStaticPublicKey()
+            ?.joinToString("") { "%02x".format(it) } ?: return
+        val ownSigningHex = encryptionService.getSigningPublicKey()
+            ?.joinToString("") { "%02x".format(it) } ?: return
+        val tuple = payload.tuple().normalized()
+        if (tuple.nostrPubkeyHex != identity.publicKeyHex.lowercase() ||
+            tuple.noiseKeyHex != ownNoiseHex.lowercase() ||
+            tuple.signingKeyHex != ownSigningHex.lowercase()
+        ) {
+            Log.w(TAG, "dropping identity PoP challenge: tuple is not our identity")
+            return
+        }
+        val ephemeralPublic = ContactIdentityResolver.bytesFromHex(payload.ephemeralPublicKeyHex)
+            ?: return
+        val sharedSecret = encryptionService.noiseX25519SharedSecret(ephemeralPublic) ?: return
+        val response = IdentityProof.x25519Response(
+            tuple, payload.nonceHex, payload.ephemeralPublicKeyHex, sharedSecret
+        ) ?: return
+        NostrTransport.getInstance(application).sendIdentityPop(
+            senderPubkey,
+            IdentityPopCodec.encodeResponse(
+                IdentityPopResponsePayload(payload.requestId, response)
+            )
+        )
+        Log.d(TAG, "identity PoP challenge answered for request ${payload.requestId.take(8)}…")
+    }
+
+    /**
+     * Verify an identity PoP response against the single-use registry.
+     * Success marks the contact's Noise binding verified; failure
+     * (wrong, replayed, expired, unknown request) is logged and the
+     * binding stays unverified — fail closed.
+     */
+    private fun handleIdentityPopResponse(content: String, senderPubkey: String) {
+        val payload = IdentityPopCodec.decodeResponse(content) ?: return
+        val ok = IdentityChallengeRegistry.verifier.verifyAndConsume(
+            payload.requestId, payload.responseHex
+        )
+        if (!ok) {
+            Log.w(TAG, "identity PoP response rejected for request ${payload.requestId.take(8)}…")
+            return
+        }
+        val noiseKey = FavoritesPersistenceService.shared.findNoiseKey(senderPubkey)
+        if (noiseKey != null) {
+            FavoritesPersistenceService.shared.markNoiseVerified(noiseKey)
+        }
+        Log.d(TAG, "identity PoP verified for request ${payload.requestId.take(8)}…")
     }
 
     /**
