@@ -54,6 +54,9 @@ import com.bitchat.android.model.shouldPullOnNewerVersion
 import com.bitchat.android.model.shouldPullOnOpenOrStart
 import com.bitchat.android.model.groupDefaultName
 import com.bitchat.android.model.isDefaultGroupName
+import com.bitchat.android.model.GROUP_SNAPSHOT_INTERVAL
+import com.bitchat.android.model.applyRosterDelta
+import com.bitchat.android.model.applyRosterSnapshot
 import com.bitchat.android.nostr.NostrIdentityBridge
 import com.bitchat.android.ui.DataManager
 import com.bitchat.android.util.hexEncodedString
@@ -680,6 +683,84 @@ class GroupKeyManager private constructor(
     }
 
     /**
+     * Member side: apply an authenticated owner roster event (S4) —
+     * `roster_delta` / `remove` / broadcast `snapshot`. The handler
+     * has verified owner sender + Ed25519 signature; revision/hash
+     * acceptance is the pure logic in `model/GroupRosterSync`. A gap
+     * or hash mismatch rejects the event and starts an S3 snapshot
+     * pull: the delta is an optimization, the snapshot is the truth.
+     * The bundle + snapshot DM push on membership change is unchanged,
+     * so old builds ignoring deltas still get full state.
+     */
+    fun applyRosterControl(groupId: String, control: GroupControlEvent) {
+        val record = getRecord(groupId) ?: return
+        val outcome = if (control.action == GroupControlEvent.ACTION_SNAPSHOT) {
+            applyRosterSnapshot(record, control)
+        } else {
+            applyRosterDelta(record, control)
+        }
+        val updated = outcome.record
+        if (updated != null) {
+            val ownNoise = ownNoiseKeyHex()
+            if (ownNoise == null ||
+                updated.memberForNoiseKey(ownNoise)?.status != GroupMemberStatus.ACTIVE
+            ) {
+                // We are not active in the resulting roster. Removal
+                // is delivered by the signed DM notice, which deletes
+                // the group locally; never apply a roster that drops
+                // us through the broadcast path.
+                Log.w(TAG, "roster control rejected: ${groupId.take(16)}… we are not active in result")
+                return
+            }
+            saveRecord(updated)
+            Log.d(TAG, "roster control: ${groupId.take(16)}… ${outcome.reason}")
+            if (outcome.advanced) {
+                updatePullState(groupId) { state ->
+                    state.copy(
+                        lastSyncMs = System.currentTimeMillis(),
+                        pendingKeyVersion = if (control.currentKeyVersion >= state.pendingKeyVersion) 0
+                        else state.pendingKeyVersion
+                    )
+                }
+                try {
+                    onBundleAdvanced?.invoke(groupId)
+                } catch (e: Exception) {
+                    Log.w(TAG, "roster control: resubscribe callback failed: ${e.message}")
+                }
+            }
+            return
+        }
+        Log.d(TAG, "roster control: ${groupId.take(16)}… ${outcome.reason}")
+        if (outcome.needsPull) {
+            noteRosterSyncGap(groupId, control.currentKeyVersion)
+        }
+    }
+
+    /**
+     * A roster delta/snapshot could not be reconciled with local
+     * state (gap or hash mismatch): proof local state is stale or
+     * diverged. Record the sighting and start an S3 snapshot pull,
+     * subject to the chain cooldown — same gate as a newer key
+     * version sighting.
+     */
+    private fun noteRosterSyncGap(groupId: String, seenKeyVersion: Int) {
+        val record = getRecord(groupId) ?: return
+        if (isOwner(record)) return
+        val now = System.currentTimeMillis()
+        updatePullState(groupId) { state ->
+            state.copy(
+                newerVersionSeenMs = now,
+                pendingKeyVersion = maxOf(state.pendingKeyVersion, seenKeyVersion)
+            )
+        }
+        if (shouldPullOnNewerVersion(pullState(groupId).lastChainStartMs, now)) {
+            startPullChain(groupId, "roster delta gap/hash mismatch")
+        } else {
+            Log.d(TAG, "pull: roster gap for ${groupId.take(16)}…; chain cooldown, not pulling yet")
+        }
+    }
+
+    /**
      * Set this member's own per-group alias （群昵称） and broadcast it
      * as [GroupControlEvent.ACTION_ALIAS]. Any ACTIVE member may set
      * their own; blank clears. The alias is stored locally first
@@ -1294,9 +1375,27 @@ class GroupKeyManager private constructor(
         if (removalNoticeTarget != null) sendRemovalNotice(refreshedRecord, removalNoticeTarget)
         val poster = controlEventPoster
         if (poster == null) {
-            Log.w(TAG, "publishMembershipChange: no control-event poster; delta not broadcast (S4 applies it)")
+            Log.w(TAG, "publishMembershipChange: no control-event poster; delta not broadcast")
         } else if (!poster(deltaEvent)) {
             Log.w(TAG, "publishMembershipChange: control-event post failed")
+        }
+        // S4: broadcast a full snapshot every GROUP_SNAPSHOT_INTERVAL
+        // control revisions so a member that missed intermediate
+        // deltas can heal from the relay lookback without a pull.
+        // The bundle + snapshot DM push above is unchanged — old
+        // builds ignoring deltas still receive full state.
+        if (poster != null &&
+            refreshedRecord.controlSequence % GROUP_SNAPSHOT_INTERVAL == 0L
+        ) {
+            if (poster(snapshot)) {
+                Log.d(
+                    TAG,
+                    "publishMembershipChange: snapshot broadcast at seq " +
+                        "${refreshedRecord.controlSequence} (every $GROUP_SNAPSHOT_INTERVAL)"
+                )
+            } else {
+                Log.w(TAG, "publishMembershipChange: snapshot broadcast failed")
+            }
         }
         Log.d(TAG, "publishMembershipChange: ${refreshedRecord.groupId.take(16)}… rev ${refreshedRecord.rosterRevision} v$newVersion")
         return refreshedRecord

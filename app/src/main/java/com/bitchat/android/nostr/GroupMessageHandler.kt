@@ -35,9 +35,11 @@ import java.util.concurrent.ConcurrentHashMap
  * Control-marker events: the owner-rendered group icon
  * ([GroupControlEvent.ACTION_ICON], 2026-12-15), owner rename/notice
  * ([GroupControlEvent.ACTION_RENAME] / [GroupControlEvent.ACTION_ANNOUNCE]),
- * and per-member alias ([GroupControlEvent.ACTION_ALIAS]) are applied
- * today; roster control events are still parsed and dropped (S4
- * applies them). Owner actions are accepted only when the
+ * per-member alias ([GroupControlEvent.ACTION_ALIAS]), and roster
+ * sync ([GroupControlEvent.ACTION_ROSTER_DELTA] /
+ * [GroupControlEvent.ACTION_REMOVE] / broadcast
+ * [GroupControlEvent.ACTION_SNAPSHOT], S4) are applied today. Owner
+ * actions are accepted only when the
  * signature-verified event pubkey is the roster owner's, the owner
  * entry is ACTIVE, the envelope decrypts under a retained key with
  * the owner as AAD sender, and the control event's Ed25519 signature
@@ -250,9 +252,9 @@ class GroupMessageHandler(
     }
 
     /**
-     * Control-marker path. Icon, rename, and notice are owner-only;
-     * alias is sent by the member themself; every other action is
-     * logged and dropped (S4 applies roster control events).
+     * Control-marker path. Icon, rename, notice, and roster sync
+     * are owner-only; alias is sent by the member themself; every
+     * other action is logged and dropped.
      * Authentication is fail-closed: the event's Nostr signature was
      * verified by the caller, the pubkey must match an ACTIVE roster
      * entry (the owner for owner actions), the envelope must decrypt
@@ -317,7 +319,10 @@ class GroupMessageHandler(
         when (control.action) {
             GroupControlEvent.ACTION_ICON,
             GroupControlEvent.ACTION_RENAME,
-            GroupControlEvent.ACTION_ANNOUNCE -> {
+            GroupControlEvent.ACTION_ANNOUNCE,
+            GroupControlEvent.ACTION_ROSTER_DELTA,
+            GroupControlEvent.ACTION_REMOVE,
+            GroupControlEvent.ACTION_SNAPSHOT -> {
                 val owner = record.ownerEntry() ?: run {
                     Log.d(TAG, "dropping control event: no owner entry for ${groupId.take(16)}…")
                     return
@@ -354,6 +359,13 @@ class GroupMessageHandler(
                             )
                         }
                     }
+                    GroupControlEvent.ACTION_ROSTER_DELTA,
+                    GroupControlEvent.ACTION_REMOVE,
+                    GroupControlEvent.ACTION_SNAPSHOT -> {
+                        // Revision/hash acceptance + pull-on-gap live
+                        // in the key manager (model/GroupRosterSync).
+                        keyManager.applyRosterControl(groupId, control)
+                    }
                     else -> {
                         val text = GroupControlPayloadCodec.decodeNotice(control.deltaJson)
                             ?.validTextOrNull() ?: run {
@@ -380,7 +392,7 @@ class GroupMessageHandler(
                 keyManager.acceptGroupAlias(groupId, sender.noiseKeyHex, payload)
             }
             else -> {
-                Log.d(TAG, "control event for ${groupId.take(16)}…: ${control.action} parsed and dropped (S4 applies control events)")
+                Log.d(TAG, "control event for ${groupId.take(16)}…: ${control.action} parsed and dropped (not applied yet)")
             }
         }
     }
