@@ -115,6 +115,7 @@ private sealed interface LinkzPage {
     data object DebugLogs : LinkzPage
     data object Settings : LinkzPage
     data object NewGroup : LinkzPage
+    data object Moments : LinkzPage
     data class GroupInfo(val groupId: String) : LinkzPage
 }
 
@@ -156,6 +157,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
     var showNewFriends by remember { mutableStateOf(false) }
     var showDebugLogs by remember { mutableStateOf(false) }
     var showNewGroup by remember { mutableStateOf(false) }
+    var showMoments by remember { mutableStateOf(false) }
 
     val inTimeline = currentChannel != null ||
         selectedLocationChannel is ChannelID.Location ||
@@ -182,6 +184,7 @@ fun LinkzShell(viewModel: ChatViewModel) {
         showDebugLogs -> LinkzPage.DebugLogs
         showSettings -> LinkzPage.Settings
         showNewGroup -> LinkzPage.NewGroup
+        showMoments -> LinkzPage.Moments
         else -> LinkzPage.Home
     }
 
@@ -311,6 +314,13 @@ fun LinkzShell(viewModel: ChatViewModel) {
                     }
                 )
             }
+            LinkzPage.Moments -> {
+                BackHandler { showMoments = false }
+                LinkzMomentsScreen(
+                    ownNickname = nickname,
+                    onBack = { showMoments = false }
+                )
+            }
             LinkzPage.Home -> {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
@@ -362,7 +372,8 @@ fun LinkzShell(viewModel: ChatViewModel) {
                             connectedPeersCount = connectedPeers.size,
                             joinedChannels = joinedChannels,
                             onOpenMeshTimeline = { showMeshTimeline = true },
-                            onShowLocationChannels = { showLocationChannelsSheet = true }
+                            onShowLocationChannels = { showLocationChannelsSheet = true },
+                            onShowMoments = { showMoments = true }
                         )
                         LinkzTab.ME -> LinkzMeTab(
                             viewModel = viewModel,
@@ -1513,8 +1524,12 @@ private fun LinkzDiscoverTab(
     connectedPeersCount: Int,
     joinedChannels: Set<String>,
     onOpenMeshTimeline: () -> Unit,
-    onShowLocationChannels: () -> Unit
+    onShowLocationChannels: () -> Unit,
+    onShowMoments: () -> Unit = {}
 ) {
+    val momentsUnread by com.bitchat.android.services.MomentsManager
+        .getInstance(androidx.compose.ui.platform.LocalContext.current)
+        .hasUnread.collectAsStateWithLifecycle()
     Column(modifier = Modifier.fillMaxSize()) {
         LinkzTopBar(title = "Discover")
         Surface(
@@ -1522,6 +1537,12 @@ private fun LinkzDiscoverTab(
             color = MaterialTheme.colorScheme.background
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LinkzMenuRow(
+                    title = if (momentsUnread) "Moments  ●" else "Moments",
+                    subtitle = "Friends' moments （朋友圈）",
+                    onClick = onShowMoments
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 LinkzSectionHeader(text = "Nearby")
                 LinkzMenuRow(
