@@ -1,6 +1,7 @@
 package com.bitchat.android.nostr
 
 import com.bitchat.android.model.GROUP_BROADCAST_KIND
+import com.bitchat.android.model.MOMENTS_KIND
 import com.google.gson.*
 import com.google.gson.annotations.SerializedName
 import java.lang.reflect.Type
@@ -81,6 +82,16 @@ data class NostrFilter(
                 kinds = listOf(GROUP_BROADCAST_KIND),
                 since = since?.let { (it / 1000).toInt() },
                 tagFilters = mapOf("d" to listOf(groupId)),
+                limit = limit
+            )
+        }
+
+        /** Moments events (kind 1042) from mutual friends + self, 60-day lookback. */
+        fun moments(authors: List<String>, since: Long? = null, limit: Int = 500): NostrFilter {
+            return NostrFilter(
+                kinds = listOf(MOMENTS_KIND),
+                authors = authors,
+                since = since?.let { (it / 1000).toInt() },
                 limit = limit
             )
         }

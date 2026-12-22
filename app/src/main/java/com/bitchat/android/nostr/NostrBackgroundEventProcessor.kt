@@ -65,6 +65,8 @@ internal class NostrBackgroundEventProcessor(
         addChannelMessage = AppStateStore::addChannelMessage
     )
     private val groupKeyManager = GroupKeyManager.getInstance(application.applicationContext)
+    private val momentsManager =
+        com.bitchat.android.services.MomentsManager.getInstance(application.applicationContext)
     private val encryptionService = EncryptionService(application.applicationContext)
     private val groupIconManager = GroupIconManager.getInstance(application.applicationContext)
     private val groupMessageHandler = GroupMessageHandler(
@@ -123,7 +125,8 @@ internal class NostrBackgroundEventProcessor(
         dataManager = dataManager,
         groupBundleConsumer = groupKeyManager,
         groupRemovalNoticeConsumer = groupKeyManager,
-        groupPullRequestConsumer = groupKeyManager
+        groupPullRequestConsumer = groupKeyManager,
+        momentsDmConsumer = { sender, content -> momentsManager.tryConsumeDm(sender, content) }
     )
 
     init {
@@ -203,6 +206,10 @@ internal class NostrBackgroundEventProcessor(
     fun onGeohashMessage(event: NostrEvent, geohash: String) {
         refreshBlockLists()
         geohashMessageHandler.onEvent(event, geohash)
+    }
+
+    fun onMomentsEvent(event: NostrEvent) {
+        momentsManager.onEvent(event)
     }
 
     fun onGroupMessage(event: NostrEvent) {

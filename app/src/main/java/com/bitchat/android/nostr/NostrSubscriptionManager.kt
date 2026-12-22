@@ -110,6 +110,17 @@ class NostrSubscriptionManager(
         )
     }
 
+    /** Subscribe to Moments events from friends + self on the default relays. */
+    fun subscribeMoments(
+        authors: List<String>,
+        sinceMs: Long,
+        id: String,
+        handler: (NostrEvent) -> Unit
+    ) {
+        val filter = NostrFilter.moments(authors, sinceMs)
+        relayManager.subscribe(filter = filter, id = id, handler = handler, owner = owner)
+    }
+
     fun unsubscribe(id: String) {
         runCatching { relayManager.unsubscribe(id) }
     }

@@ -35,6 +35,7 @@ class NostrDirectMessageHandler(
     private val groupBundleConsumer: com.bitchat.android.model.GroupBundleConsumer? = null,
     private val groupRemovalNoticeConsumer: com.bitchat.android.model.GroupRemovalNoticeConsumer? = null,
     private val groupPullRequestConsumer: com.bitchat.android.model.GroupPullRequestConsumer? = null,
+    private val momentsDmConsumer: ((String, String) -> Boolean)? = null,
     private val seenStoreProvider: () -> SeenMessageStore = {
         SeenMessageStore.getInstance(application)
     }
@@ -383,6 +384,12 @@ class NostrDirectMessageHandler(
                 // key manager authorizes against the roster; a denied
                 // request still never reaches the transcript.
                 if (groupPullRequestConsumer?.tryConsumePullRequest(null, senderPubkey, pm.content) == true) {
+                    return
+                }
+
+                // Moments key request/grant/re-publish DMs are consumed
+                // here too, never rendered. Manager authorizes friends.
+                if (momentsDmConsumer?.invoke(senderPubkey, pm.content) == true) {
                     return
                 }
 

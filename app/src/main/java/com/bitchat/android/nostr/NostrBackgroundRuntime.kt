@@ -78,6 +78,7 @@ object NostrBackgroundRuntime {
         subscriptions.connect()
         subscribeAccountDm()
         refreshGroupSubscriptions()
+        refreshMomentsSubscription()
         observeSelectedChannel()
         startPresenceScheduler()
         // Pull recovery (S3) app-start check: heals a group whose last
@@ -224,6 +225,21 @@ object NostrBackgroundRuntime {
      * requests can arrive while the app runs in the background. Re-run
      * whenever the invite is created, regenerated, or consumed.
      */
+    /** Moments subscription: kind 1042 from mutual friends + self, 60-day lookback. */
+    fun refreshMomentsSubscription() {
+        if (!initialized) return
+        val authors = com.bitchat.android.services.MomentsManager
+            .getInstance(application).friendPubkeys()
+        if (authors.isEmpty()) return
+        subscriptions.unsubscribe("moments-feed")
+        subscriptions.subscribeMoments(
+            authors = authors,
+            sinceMs = System.currentTimeMillis() - 60L * 86_400_000,
+            id = "moments-feed",
+            handler = { event -> eventProcessor.onMomentsEvent(event) }
+        )
+    }
+
     fun refreshInviteSubscription() {
         if (!initialized) return
         subscriptions.unsubscribe("invite-messages")
