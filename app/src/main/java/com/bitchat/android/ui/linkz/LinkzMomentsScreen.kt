@@ -84,6 +84,11 @@ fun LinkzMomentsScreen(ownNickname: String, onBack: () -> Unit) {
             TextButton(onClick = onBack) { Text("‹ Back") }
             Text("Moments", fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
                 modifier = Modifier.weight(1f))
+            TextButton(onClick = {
+                com.bitchat.android.nostr.NostrBackgroundRuntime
+                    .refreshMomentsSubscription()
+                manager.markOpened()
+            }) { Text("Refresh") }
             // Camera button: long-press = text post (WeChat). M1 text-only,
             // so tap opens the same composer.
             Box(

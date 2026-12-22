@@ -2077,7 +2077,13 @@ class ChatViewModel(
     // Thin wrappers so the Linkz Contacts tab can block and unblock peers
     // through the existing PrivateChatManager; no protocol change.
     fun blockPeer(peerID: String): Boolean {
-        return privateChatManager.blockPeer(peerID, meshServiceFacade)
+        val blocked = privateChatManager.blockPeer(peerID, meshServiceFacade)
+        // Moments: block triggers instant key rotation (decided).
+        if (blocked) {
+            com.bitchat.android.services.MomentsManager
+                .getInstance(getApplication()).rotateNow("block")
+        }
+        return blocked
     }
 
     fun unblockPeer(peerID: String): Boolean {
