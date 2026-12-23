@@ -12,8 +12,10 @@ import com.google.gson.Gson
  * advance, so the requester tries responders sequentially with a
  * per-attempt timeout and moves on when no bundle lands.
  *
- * The response is the full current bundle + snapshot, exactly what a
- * membership-change push carries. The bundle is owner-signed; a
+ * The response is the full current bundle + snapshot from the owner
+ * (gzip above the snapshot-push threshold); a non-owner relays its
+ * stored owner-signed payload, which in a large group may be
+ * bundle-only. The bundle is owner-signed; a
  * non-owner responder can only relay the owner-signed bytes it stored
  * when the bundle reached it — it cannot mint a version. The bundle
  * carries the current key only, so a late joiner (or a member offline

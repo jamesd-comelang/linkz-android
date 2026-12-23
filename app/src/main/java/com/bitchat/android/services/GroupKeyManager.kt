@@ -53,6 +53,8 @@ import com.bitchat.android.model.groupPullResponderOrder
 import com.bitchat.android.model.shouldPullOnNewerVersion
 import com.bitchat.android.model.shouldPullOnOpenOrStart
 import com.bitchat.android.model.groupDefaultName
+import com.bitchat.android.model.GROUP_SNAPSHOT_PUSH_MAX_MEMBERS
+import com.bitchat.android.model.groupSnapshotPushToAll
 import com.bitchat.android.model.isDefaultGroupName
 import com.bitchat.android.model.GROUP_SNAPSHOT_INTERVAL
 import com.bitchat.android.model.applyRosterDelta
@@ -112,6 +114,15 @@ class GroupKeyManager private constructor(
 
     companion object {
         private const val TAG = "GroupKey"
+
+        /**
+         * How long a bundle-only receiver waits for the roster delta
+         * broadcast before pulling a snapshot. The owner posts the
+         * delta right after the bundle DM push; 90s covers relay /
+         * Tor delivery lag without making a genuinely missed delta
+         * wait for the next heal trigger.
+         */
+        private const val GROUP_BUNDLE_ONLY_DELTA_GRACE_MS: Long = 90_000L
 
         /** Encrypted-prefs key holding one group's stored key versions. */
         private fun keyStoreKey(groupId: String): String = "group_keys_$groupId"
@@ -516,6 +527,24 @@ class GroupKeyManager private constructor(
             deltaJson = GroupChat.encodeRecord(refreshed)
         ).withSignature { data -> encryptionService.signData(data) } ?: return false
         saveRecord(refreshed)
+        if (!groupSnapshotPushToAll(refreshed.members.size)) {
+            // Large group (Option A): a nickname refresh must not fan
+            // out a full snapshot to every member. Names lag until the
+            // next pull/bootstrap; the stored payload is refreshed so
+            // a pull response serves current names. Returns false: no
+            // push went out.
+            storeJoinPayloadJson(
+                refreshed.groupId,
+                GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot), gzip = true)
+            )
+            Log.d(
+                TAG,
+                "syncRosterNicknames: ${groupId.take(16)}… large group " +
+                    "(${refreshed.members.size} members); names saved, no snapshot fan-out, " +
+                    "members refresh on pull"
+            )
+            return false
+        }
         pushBundleToMembers(refreshed, bundle, snapshot)
         Log.d(TAG, "syncRosterNicknames: ${groupId.take(16)}… names re-pushed at rev ${refreshed.rosterRevision}")
         return true
@@ -703,8 +732,10 @@ class GroupKeyManager private constructor(
      * acceptance is the pure logic in `model/GroupRosterSync`. A gap
      * or hash mismatch rejects the event and starts an S3 snapshot
      * pull: the delta is an optimization, the snapshot is the truth.
-     * The bundle + snapshot DM push on membership change is unchanged,
-     * so old builds ignoring deltas still get full state.
+     * At/below the snapshot-push threshold the bundle + snapshot DM
+     * push is unchanged, so old builds ignoring deltas still get
+     * full state; above it this delta path is load-bearing and a
+     * gap/hash mismatch pulls a snapshot.
      */
     fun applyRosterControl(groupId: String, control: GroupControlEvent) {
         val record = getRecord(groupId) ?: return
@@ -1027,22 +1058,45 @@ class GroupKeyManager private constructor(
         identityStore.storeSecureValue("group_bundle_payload_$groupId", payloadJson)
     }
 
-    /** Push the signed bundle + snapshot to every non-owner member by DM. */
-    private fun pushBundleToMembers(record: GroupRecord, bundle: GroupKeyBundle, snapshot: GroupControlEvent) {
+    /**
+     * Push the signed bundle to every non-owner active member by DM.
+     *
+     * At/below [GROUP_SNAPSHOT_PUSH_MAX_MEMBERS] every member gets
+     * bundle + snapshot, byte-identical to before Option A. Above
+     * the threshold only [snapshotRecipients] (the newly added /
+     * re-added members, who have no prior roster to delta from; all
+     * invitees at creation) get bundle + snapshot, gzip-encoded;
+     * every other member gets a bundle-only DM and takes the roster
+     * from the signed delta broadcast. The full payload is always
+     * stored locally so this device can serve pulls.
+     */
+    private fun pushBundleToMembers(
+        record: GroupRecord,
+        bundle: GroupKeyBundle,
+        snapshot: GroupControlEvent,
+        snapshotRecipients: Set<String>? = null
+    ) {
+        val large = !groupSnapshotPushToAll(record.members.size)
+        val fullPayloadJson = GroupChat.encodeJoinPayload(
+            GroupJoinPayload(bundle, snapshot), gzip = large
+        )
         // Keep our own copy: the owner serves pull requests from the
         // same stored payload members relay.
-        storeJoinPayloadJson(
-            record.groupId,
-            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
-        )
+        storeJoinPayloadJson(record.groupId, fullPayloadJson)
         val sender = dmSender
         if (sender == null) {
             Log.w(TAG, "pushBundle: no DmSender attached; bundle not pushed to ${record.members.size - 1} members")
             return
         }
-        val payloadJson = GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
-        val content = GROUP_BUNDLE_DM_PREFIX +
+        fun dmContent(payloadJson: String): String = GROUP_BUNDLE_DM_PREFIX +
             Base64.encodeToString(payloadJson.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
+        val fullContent = dmContent(fullPayloadJson)
+        val bundleOnlyContent by lazy {
+            dmContent(GroupChat.encodeJoinPayload(GroupJoinPayload(bundle)))
+        }
+        fun getsSnapshot(member: GroupMember): Boolean =
+            !large || snapshotRecipients == null ||
+                member.noiseKeyHex.lowercase() in snapshotRecipients
         // Success lines too, not only failures: a blank pushBundle search
         // after a re-add must mean the push never ran. "Accepted" is the
         // router's verdict (mesh / Nostr / queued); the router logs the
@@ -1050,8 +1104,9 @@ class GroupKeyManager private constructor(
         Log.d(
             TAG,
             "pushBundle: ${record.groupId.take(16)}… rev ${record.rosterRevision} " +
-                "v${bundle.keyVersion}, ${content.length} chars, " +
-                "to ${record.activeMembers().size - 1} members"
+                "v${bundle.keyVersion}, ${fullContent.length} chars full" +
+                (if (large) ", bundle-only to existing members" else "") +
+                ", to ${record.activeMembers().size - 1} members"
         )
         for (member in record.activeMembers()) {
             if (member.noiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true)) continue
@@ -1060,6 +1115,7 @@ class GroupKeyManager private constructor(
                 Log.w(TAG, "pushBundle: no peer ID for member ${member.noiseKeyHex.take(8)}…; skipped")
                 continue
             }
+            val content = if (getsSnapshot(member)) fullContent else bundleOnlyContent
             val nickname = contactNickname(member.noiseKeyHex) ?: ""
             val sent = try {
                 sender.send(content, peerId, nickname, UUID.randomUUID().toString())
@@ -1303,7 +1359,8 @@ class GroupKeyManager private constructor(
     /**
      * The rotation activation sequence shared by add and remove (plan
      * §1.1): create the new key → sign the bundle, snapshot, and delta →
-     * push the bundle + snapshot by DM → send the removal notice (remove
+     * push the bundle by DM (snapshot only at/below the threshold or
+     * to added members) → send the removal notice (remove
      * only) → publish the signed transition under the new key. The owner
      * publishes after the push attempts complete and never blocks on
      * confirmed receipt from every member.
@@ -1391,7 +1448,14 @@ class GroupKeyManager private constructor(
 
         storeKeyVersion(refreshedRecord.groupId, newVersion, newKeyBytes, refreshedRecord.rosterRevision)
         saveRecord(refreshedRecord)
-        pushBundleToMembers(refreshedRecord, bundle, snapshot)
+        // Option A: above the threshold only the added/re-added
+        // members (no prior roster) get the snapshot; existing
+        // members get bundle-only + the delta broadcast below.
+        pushBundleToMembers(
+            refreshedRecord, bundle, snapshot,
+            snapshotRecipients = refreshedDelta.added
+                .map { it.noiseKeyHex.lowercase() }.toSet()
+        )
         if (removalNoticeTarget != null) sendRemovalNotice(refreshedRecord, removalNoticeTarget)
         val poster = controlEventPoster
         if (poster == null) {
@@ -1402,9 +1466,11 @@ class GroupKeyManager private constructor(
         // S4: broadcast a full snapshot every GROUP_SNAPSHOT_INTERVAL
         // control revisions so a member that missed intermediate
         // deltas can heal from the relay lookback without a pull.
-        // The bundle + snapshot DM push above is unchanged — old
-        // builds ignoring deltas still receive full state.
+        // Above the snapshot-push threshold this broadcast is skipped:
+        // one ~187 KB event is exactly what a 64 KB relay rejects
+        // (silently), and the pull path covers the heal.
         if (poster != null &&
+            groupSnapshotPushToAll(refreshedRecord.members.size) &&
             refreshedRecord.controlSequence % GROUP_SNAPSHOT_INTERVAL == 0L
         ) {
             if (poster(snapshot)) {
@@ -1503,6 +1569,12 @@ class GroupKeyManager private constructor(
         }
         val bundle = payload.bundle
         val snapshotEvent = payload.snapshot
+        if (snapshotEvent == null) {
+            // Bundle-only push (large group, Option A): key + roster
+            // hash only; the roster arrives via the delta broadcast.
+            consumeBundleOnly(senderPeerID, senderNostrPubkeyHex, payload)
+            return true
+        }
         if (bundle.groupId != snapshotEvent.groupId || !GroupChat.isValidGroupId(bundle.groupId)) {
             Log.w(TAG, "consumeBundle: bundle/snapshot group mismatch")
             return true
@@ -1622,7 +1694,12 @@ class GroupKeyManager private constructor(
             (bundle.keyVersion == storedPayload.bundle.keyVersion &&
                 bundle.rosterRevision >= storedPayload.bundle.rosterRevision)
         ) {
-            storeJoinPayloadJson(record.groupId, GroupChat.encodeJoinPayload(payload))
+            storeJoinPayloadJson(
+                record.groupId,
+                GroupChat.encodeJoinPayload(
+                    payload, gzip = !groupSnapshotPushToAll(record.members.size)
+                )
+            )
         }
         Log.d(TAG, "consumeBundle: stored ${record.groupId.take(16)}… v${bundle.keyVersion} rev ${record.rosterRevision}")
         // Pull bookkeeping: only an ADVANCING bundle counts as a sync
@@ -1663,6 +1740,166 @@ class GroupKeyManager private constructor(
             }
         }
         return true
+    }
+
+    /**
+     * Consume a bundle-only DM (large group above
+     * [GROUP_SNAPSHOT_PUSH_MAX_MEMBERS], Option A): the owner-signed
+     * bundle delivers the new key and the resulting roster hash; the
+     * roster itself arrives via the signed delta broadcast, which the
+     * owner posts right after the DM push. Fail closed, same trust
+     * anchor as the snapshot path but stricter: bundle-only is only
+     * accepted for a group we already hold (bootstrap needs the
+     * snapshot), the bundle owner must be our local record's owner,
+     * the sender must be the owner or an ACTIVE local member, and
+     * the bundle signature must verify against the local owner key.
+     *
+     * Roster reconciliation: if our roster already hashes to the
+     * bundle's roster hash, we are current. If not, the delta is
+     * expected within seconds — pulling immediately would make every
+     * member pull a snapshot and defeat Option A — so the gap is
+     * recorded (pending version, sync clock NOT advanced) and a
+     * delayed re-check starts a pull only if the roster still does
+     * not reconcile. A later delta that cannot apply also triggers
+     * the pull through the usual gap path.
+     */
+    private fun consumeBundleOnly(
+        senderPeerID: String?,
+        senderNostrPubkeyHex: String?,
+        payload: GroupJoinPayload
+    ) {
+        val bundle = payload.bundle
+        val local = getRecord(bundle.groupId) ?: run {
+            Log.w(TAG, "consumeBundle: bundle-only for unknown group; snapshot bootstrap required")
+            return
+        }
+        val ownerEntry = local.ownerEntry()
+        if (ownerEntry == null || ownerEntry.ed25519SigningKeyHex.isBlank()) {
+            Log.w(TAG, "consumeBundle: local record has no owner entry with a signing key")
+            return
+        }
+        if (!bundle.ownerIdentity.equals(local.ownerNoiseKeyHex, ignoreCase = true)) {
+            Log.w(TAG, "consumeBundle: bundle-only owner differs from local record owner")
+            return
+        }
+        fun senderIs(member: GroupMember): Boolean = when {
+            senderNostrPubkeyHex != null ->
+                member.nostrPubkeyHex.equals(senderNostrPubkeyHex, ignoreCase = true)
+            senderPeerID != null ->
+                ContactIdentityResolver.peerIdForNoiseKeyHex(member.noiseKeyHex)
+                    ?.equals(senderPeerID.lowercase()) == true
+            else -> false
+        }
+        val sender = local.members.firstOrNull { senderIs(it) }
+        if (sender == null || sender.status != GroupMemberStatus.ACTIVE) {
+            Log.w(TAG, "consumeBundle: bundle-only sender is not an active member")
+            return
+        }
+        val verifier: (ByteArray, ByteArray, ByteArray) -> Boolean =
+            { signature, data, key -> encryptionService.verifyEd25519Signature(signature, data, key) }
+        if (!bundle.verifySignature(ownerEntry.ed25519SigningKeyHex, verifier)) {
+            Log.w(TAG, "consumeBundle: bundle-only signature invalid")
+            return
+        }
+        val ownNoise = ownNoiseKeyHex()
+        if (ownNoise == null || local.memberForNoiseKey(ownNoise)?.status != GroupMemberStatus.ACTIVE) {
+            Log.w(TAG, "consumeBundle: we are not an active member of this group")
+            return
+        }
+        val keyBytes = bundle.keyBytesOrNull() ?: run {
+            Log.w(TAG, "consumeBundle: bundle-only key malformed")
+            return
+        }
+        val previousVersion = retainedKeyVersions(bundle.groupId).maxOrNull() ?: 0
+        if (bundle.keyVersion < previousVersion ||
+            bundle.rosterRevision < local.rosterRevision
+        ) {
+            Log.w(
+                TAG,
+                "consumeBundle: stale bundle-only v${bundle.keyVersion} " +
+                    "rev ${bundle.rosterRevision} (holding v$previousVersion rev ${local.rosterRevision})"
+            )
+            return
+        }
+        storeKeyVersion(bundle.groupId, bundle.keyVersion, keyBytes, bundle.rosterRevision)
+        // Stored pull payload: replace only when this bundle is newer
+        // than what we hold, so a responder serves the newest key it
+        // has. An equal-state bundle-only must not evict a stored
+        // snapshot payload (that snapshot is what lets a non-owner
+        // serve a roster heal). A newer bundle-only does replace it:
+        // serving a stale snapshot+bundle would hand the requester an
+        // old key, while bundle-only at least advances the key and
+        // the roster heals via delta lookback or a later pull.
+        val storedPayload = storedJoinPayloadJson(bundle.groupId)
+            ?.let { GroupChat.decodeJoinPayload(it) }
+        if (storedPayload == null ||
+            bundle.keyVersion > storedPayload.bundle.keyVersion ||
+            (bundle.keyVersion == storedPayload.bundle.keyVersion &&
+                bundle.rosterRevision > storedPayload.bundle.rosterRevision)
+        ) {
+            storeJoinPayloadJson(bundle.groupId, GroupChat.encodeJoinPayload(payload))
+        }
+        val advanced = bundle.keyVersion > previousVersion ||
+            bundle.rosterRevision > local.rosterRevision
+        val rosterMatches = bundle.rosterRevision == local.rosterRevision &&
+            GroupChat.computeRosterHash(local, bundle.ownerEpoch, bundle.keyVersion) ==
+            bundle.rosterHash
+        Log.d(
+            TAG,
+            "consumeBundle: bundle-only ${bundle.groupId.take(16)}… v${bundle.keyVersion} " +
+                "rev ${bundle.rosterRevision} rosterMatches=$rosterMatches"
+        )
+        updatePullState(bundle.groupId) { state ->
+            state.copy(
+                // Only a reconciled roster counts as a sync; a
+                // mismatched one keeps the heal gate armed.
+                lastSyncMs = if (advanced && rosterMatches) {
+                    System.currentTimeMillis()
+                } else {
+                    state.lastSyncMs
+                },
+                newerVersionSeenMs = if (rosterMatches) {
+                    state.newerVersionSeenMs
+                } else {
+                    System.currentTimeMillis()
+                },
+                pendingKeyVersion = if (rosterMatches) {
+                    if (bundle.keyVersion >= state.pendingKeyVersion) 0
+                    else state.pendingKeyVersion
+                } else {
+                    maxOf(state.pendingKeyVersion, bundle.keyVersion)
+                }
+            )
+        }
+        if (advanced) {
+            try {
+                onBundleAdvanced?.invoke(bundle.groupId)
+            } catch (e: Exception) {
+                Log.w(TAG, "consumeBundle: bundle-advanced callback failed: ${e.message}")
+            }
+        }
+        if (!rosterMatches) {
+            // Delta grace period, then pull if still unreconciled.
+            scope.launch {
+                delay(GROUP_BUNDLE_ONLY_DELTA_GRACE_MS)
+                val current = getRecord(bundle.groupId) ?: return@launch
+                // Reconciled when the delta landed (exact revision +
+                // hash) or state already moved past this bundle.
+                val reconciled = current.rosterRevision > bundle.rosterRevision ||
+                    (current.rosterRevision == bundle.rosterRevision &&
+                        GroupChat.computeRosterHash(
+                            current, bundle.ownerEpoch, bundle.keyVersion
+                        ) == bundle.rosterHash)
+                if (!reconciled) {
+                    Log.d(
+                        TAG,
+                        "consumeBundle: roster still unreconciled after delta grace " +
+                            "for ${bundle.groupId.take(16)}…; pulling snapshot"
+                    )
+                    noteRosterSyncGap(bundle.groupId, bundle.keyVersion)
+                }
+            }
+        }
     }
 
     // MARK: - Consume a removal notice DM (GroupRemovalNoticeConsumer)
@@ -1747,11 +1984,13 @@ class GroupKeyManager private constructor(
     // MARK: - Pull recovery (S3, user decisions 2026-12-15)
     //
     // Push is primary; pull is recovery. A member who missed a bundle
-    // push requests the current bundle + snapshot by DM, trying the
+    // push requests the current bundle (+ snapshot from the owner or
+     // a snapshot holder) by DM, trying the
     // owner first, then members in roster seq order, with a per-attempt
     // timeout ("online" cannot be known in advance). The responder
     // answers only an ACTIVE roster member, with the full current
-    // bundle + snapshot — owner-signed bytes, relayed verbatim by a
+    // bundle (+ snapshot when held) — owner-signed bytes, relayed
+     // verbatim by a
     // non-owner. Removed/left/non-members get nothing. The bundle
     // carries the current key only: no pre-join or expired keys.
 
@@ -1821,13 +2060,15 @@ class GroupKeyManager private constructor(
     }
 
     /**
-     * Answer an authorized pull request with the full current bundle +
-     * snapshot by DM. The owner signs fresh bytes at the current state
-     * (same construction as the nickname re-push); a non-owner relays
-     * the stored owner-signed payload verbatim — it cannot mint a
-     * version, and a stale stored payload is still owner-signed truth
-     * the requester can verify and compare. Rate-limited per
-     * requester + group. Never logs key material.
+     * Answer an authorized pull request by DM. The owner signs fresh
+     * bundle + snapshot bytes at the current state (gzip above the
+     * snapshot-push threshold); a non-owner relays the stored
+     * owner-signed payload verbatim — it cannot mint a version. In a
+     * large group that stored payload may be bundle-only (the newest
+     * key, no roster): the requester's roster then heals via delta
+     * lookback or a later pull that reaches the owner / a member
+     * holding a snapshot payload. Rate-limited per requester +
+     * group. Never logs key material.
      */
     private fun servePullRequest(record: GroupRecord, requester: GroupMember, request: GroupPullRequest) {
         val now = System.currentTimeMillis()
@@ -1871,8 +2112,10 @@ class GroupKeyManager private constructor(
                 Log.w(TAG, "servePull: snapshot signing failed")
                 return
             }
-            GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, snapshot))
-                .also { storeJoinPayloadJson(record.groupId, it) }
+            GroupChat.encodeJoinPayload(
+                GroupJoinPayload(bundle, snapshot),
+                gzip = !groupSnapshotPushToAll(record.members.size)
+            ).also { storeJoinPayloadJson(record.groupId, it) }
         } else {
             storedJoinPayloadJson(record.groupId) ?: run {
                 Log.d(

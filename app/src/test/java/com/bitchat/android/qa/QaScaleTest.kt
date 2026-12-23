@@ -41,7 +41,7 @@ class QaScaleTest {
             println("[scale] keygen $size phones ${elapsedMs(keygenStart)}ms")
             val createStart = System.nanoTime()
             owner.createGroup(phones.drop(1))
-            println("[scale] createGroup($size) incl. bundle+snapshot fan-out " +
+            println("[scale] createGroup($size) incl. bootstrap snapshot fan-out " +
                 "${elapsedMs(createStart)}ms")
         }
 
@@ -123,7 +123,7 @@ class QaScaleTest {
     fun rosterDeltaAt500AppliesAndHashVerifies() {
         val w = World()
         val victim = w.phones[250]
-        timed("removeMember(500) delta+bundle+snapshot fan-out") {
+        timed("removeMember(500) bundle-only fan-out + delta") {
             w.owner.removeMember(victim)
         }
 
@@ -142,18 +142,21 @@ class QaScaleTest {
 
         val delta = w.relay.events(GROUP_BROADCAST_KIND).last()
         // Snapshot DMs are deliver-and-drop in FakeRelay; wire sizes
-        // come from the recorded DM metadata, byte-exact.
+        // come from the recorded DM metadata, byte-exact. Creation
+        // bootstrap DMs carry the gzip snapshot; the removal push
+        // above the threshold is bundle-only.
         val dms = w.relay.dmStats
-        val snapshotBytes = dms.filter { it.head.startsWith("{") }
-            .maxOf { it.bytes }
-        val bundleBytes = dms.filter { it.head.startsWith(GROUP_BUNDLE_DM_PREFIX) }
-            .maxOf { it.bytes }
+            .filter { it.head.startsWith(GROUP_BUNDLE_DM_PREFIX) }
+        val bootstrapBytes = dms.maxOf { it.bytes }
+        val bundleOnlyBytes = dms.minOf { it.bytes }
         println("[scale] wire sizes at 500: delta=" +
             "${delta.content.toByteArray(Charsets.UTF_8).size}B " +
-            "snapshot=${snapshotBytes}B bundle=${bundleBytes}B")
-        // Snapshot carries the full 500-member roster; guard against
-        // silent blow-up past typical relay event limits (~128KiB+).
-        assertTrue("snapshot ${snapshotBytes}B", snapshotBytes in 50_000..400_000)
+            "bootstrapGzipSnapshotDm=${bootstrapBytes}B " +
+            "bundleOnlyDm=${bundleOnlyBytes}B")
+        // Gzip bootstrap DM (prefix + Base64url of the gzip wrapper)
+        // vs the ~187 KB plain snapshot DM before Option A.
+        assertTrue("bootstrap ${bootstrapBytes}B", bootstrapBytes in 50_000..160_000)
+        assertTrue("bundle-only ${bundleOnlyBytes}B", bundleOnlyBytes < 2_000)
     }
 
     // ---------- 3: key rotation at 500 ----------
@@ -170,7 +173,11 @@ class QaScaleTest {
                 .sumOf { it.bytes.toLong() }
         }
         println("[scale] rotation DM fan-out: ${w.relay.dmStats.size - dmsBefore} " +
-            "DMs, $fanOutBytes bytes total")
+            "DMs, $fanOutBytes bytes total (was 996 DMs / ~93MB before Option A)")
+        // Bundle-only push to 498 remaining members: order-of-
+        // magnitude drop from the ~93 MB snapshot fan-out.
+        assertEquals(498, w.relay.dmStats.size - dmsBefore)
+        assertTrue("fan-out $fanOutBytes bytes", fanOutBytes < 1_000_000)
 
         assertEquals(1, victim.currentKeyVersion)
         assertFalse(victim.hasGroupKey(2))
@@ -224,5 +231,127 @@ class QaScaleTest {
         }
         val received = w.phones.count { "hello 500" in it.groupPlaintexts }
         assertEquals(500, received)
+    }
+
+    // ---------- 6: missed delta at 500 heals by pull (Option A) ----------
+
+    @Test
+    fun missedDeltaAt500BundleOnlyThenPullHeals() {
+        val w = World()
+        val victim = w.phones[10]
+        // Victim receives bundle-only DMs but misses both deltas.
+        victim.muteGroupBroadcasts = true
+        w.owner.removeMember(w.phones[499])
+        assertEquals(2, victim.currentKeyVersion)
+        assertEquals(1L, victim.groupRecord!!.rosterRevision)
+        assertTrue(victim.bundleOnlyRosterMismatch)
+        w.owner.removeMember(w.phones[498])
+        assertEquals(3, victim.currentKeyVersion)
+        assertEquals(1L, victim.groupRecord!!.rosterRevision)
+        victim.muteGroupBroadcasts = false
+
+        // Pull: owner serves the gzip snapshot, roster reconciles.
+        val dmsBefore = w.relay.dmStats.size
+        victim.pullGroup()
+        assertEquals(3L, victim.groupRecord!!.rosterRevision)
+        assertEquals(498, victim.groupRecord!!.activeMembers().size)
+        assertFalse(victim.bundleOnlyRosterMismatch)
+        val ownerHash = GroupChat.computeRosterHash(w.owner.groupRecord!!, 1, 3)
+        assertEquals(ownerHash, GroupChat.computeRosterHash(victim.groupRecord!!, 1, 3))
+        val pullBytes = w.relay.dmStats.drop(dmsBefore).maxOf { it.bytes }
+        println("[scale] missed-delta pull snapshot DM ${pullBytes}B (gzip)")
+        assertTrue("pull snapshot ${pullBytes}B", pullBytes in 50_000..160_000)
+    }
+
+    // ---------- 7: non-owner pull responder serves bundle-only ----------
+
+    @Test
+    fun nonOwnerPullResponderServesBundleOnlyThenOwnerHealsRoster() {
+        val w = World()
+        val victim = w.phones[10]
+        victim.online = false
+        w.owner.removeMember(w.phones[499])
+        victim.muteGroupBroadcasts = true
+        victim.online = true // delta replay dropped (muted); key still v1
+        victim.muteGroupBroadcasts = false
+        assertEquals(1, victim.currentKeyVersion)
+        assertEquals(1L, victim.groupRecord!!.rosterRevision)
+
+        // Owner offline: first non-owner responder relays its stored
+        // bundle-only payload — key advances, roster still behind.
+        w.owner.online = false
+        victim.pullGroup()
+        assertEquals(2, victim.currentKeyVersion)
+        assertEquals(1L, victim.groupRecord!!.rosterRevision)
+        assertTrue(victim.bundleOnlyRosterMismatch)
+
+        // Owner back: pull serves the snapshot and the roster heals.
+        w.owner.online = true
+        victim.pullGroup()
+        assertEquals(2L, victim.groupRecord!!.rosterRevision)
+        assertFalse(victim.bundleOnlyRosterMismatch)
+    }
+
+    // ---------- 8: bootstrap added member at 500 ----------
+
+    @Test
+    fun addedMemberBootstrapGzipSnapshotExistingGetBundleOnly() {
+        val w = World(499)
+        val newcomer = FakePhone("P499", w.relay)
+        val dmsBefore = w.relay.dmStats.size
+        timed("addMember 499->500") { w.owner.addMember(newcomer) }
+
+        assertEquals(500, newcomer.groupRecord!!.activeMembers().size)
+        assertEquals(2, newcomer.currentKeyVersion)
+        val ownerHash = GroupChat.computeRosterHash(w.owner.groupRecord!!, 1, 2)
+        assertEquals(
+            ownerHash, GroupChat.computeRosterHash(newcomer.groupRecord!!, 1, 2)
+        )
+        // Exactly one snapshot DM (to the newcomer); the other 498
+        // pushes are bundle-only.
+        val pushDms = w.relay.dmStats.drop(dmsBefore)
+        assertEquals(499, pushDms.size)
+        assertEquals(1, pushDms.count { it.bytes > 50_000 })
+        assertEquals(498, pushDms.count { it.bytes < 2_000 })
+        println("[scale] bootstrap snapshot DM ${pushDms.maxOf { it.bytes }}B, " +
+            "bundle-only ${pushDms.minOf { it.bytes }}B")
+
+        w.owner.sendGroupMessage("welcome newcomer")
+        assertTrue("welcome newcomer" in newcomer.groupPlaintexts)
+        for (phone in w.sample()) {
+            assertTrue("welcome newcomer" in phone.groupPlaintexts)
+        }
+    }
+
+    // ---------- 9: threshold boundary push shape ----------
+
+    @Test
+    fun thresholdBoundarySnapshotPushVsBundleOnly() {
+        // At threshold (100): legacy bundle+snapshot push to all.
+        val at = World(100)
+        var dmsBefore = at.relay.dmStats.size
+        at.owner.removeMember(at.phones[99])
+        var pushDms = at.relay.dmStats.drop(dmsBefore)
+        assertEquals(98, pushDms.size)
+        assertTrue(
+            "at-threshold DMs carry snapshot: ${pushDms.map { it.bytes }}",
+            pushDms.all { it.bytes > 10_000 }
+        )
+        assertEquals(2L, at.sample()[0].groupRecord!!.rosterRevision)
+
+        // Above threshold (101): bundle-only to existing members,
+        // roster arrives via the delta.
+        val above = World(101)
+        dmsBefore = above.relay.dmStats.size
+        above.owner.removeMember(above.phones[100])
+        pushDms = above.relay.dmStats.drop(dmsBefore)
+        assertEquals(99, pushDms.size)
+        assertTrue(
+            "above-threshold DMs bundle-only: ${pushDms.map { it.bytes }}",
+            pushDms.all { it.bytes < 2_000 }
+        )
+        assertEquals(2L, above.sample()[0].groupRecord!!.rosterRevision)
+        assertEquals(100, above.sample()[0].groupRecord!!.activeMembers().size)
+        println("[scale] threshold: 100 -> snapshot push, 101 -> bundle-only")
     }
 }

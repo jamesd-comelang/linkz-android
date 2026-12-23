@@ -199,6 +199,22 @@ class QaScenarioTest {
         assertEquals(w.cruz.currentKeyVersion, w.dave.currentKeyVersion)
     }
 
+    @Test
+    fun corruptGzipJoinPayloadRejectedStateUnchanged() {
+        val w = World()
+        w.groupOf3()
+        // Owner-crafted gzip join payload with one flipped char in
+        // the encoded body: codec must reject, Dave's state unchanged.
+        val genuine = w.cruz.currentJoinDmContent()
+        val mid = genuine.length / 2
+        val corrupt = genuine.substring(0, mid) +
+            (if (genuine[mid] == 'A') 'B' else 'A') + genuine.substring(mid + 1)
+        w.cruz.dmRaw(w.dave, corrupt)
+        assertEquals(1, w.dave.currentKeyVersion)
+        assertEquals(1L, w.dave.groupRecord!!.rosterRevision)
+        assertTrue(w.dave.log.any { it.contains("malformed/corrupt") })
+    }
+
     // ---------- scenario 3: S5 friend exchange ----------
 
     @Test

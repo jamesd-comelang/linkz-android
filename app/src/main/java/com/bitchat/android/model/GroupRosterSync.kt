@@ -18,10 +18,13 @@ package com.bitchat.android.model
  * - A snapshot carries the full record and heals any number of
  *   missed revisions, but never overwrites a newer verified state.
  *   The owner broadcasts one every [GROUP_SNAPSHOT_INTERVAL] control
- *   revisions; creation, the bundle DM push, and S3 pull responses
- *   keep carrying snapshots as before, so old builds that ignore
- *   deltas still receive full state on every membership change and
- *   cannot drift.
+ *   revisions (at/below the snapshot-push threshold; above it the
+ *   broadcast snapshot is skipped — one ~187 KB event is what a
+ *   64 KB relay rejects — and this delta path plus S3 pull carry
+ *   the roster). Creation/bootstrap and S3 pull responses keep
+ *   carrying snapshots (gzip above the threshold), and at/below
+ *   the threshold the bundle DM push does too, so old builds that
+ *   ignore deltas still receive full state in small groups.
  *
  * Pure logic in `model/` (wear-shared). Owner-signature verification
  * and sender authentication live in `nostr/GroupMessageHandler`;

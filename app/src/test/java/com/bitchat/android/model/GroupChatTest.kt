@@ -472,6 +472,98 @@ class GroupChatTest {
         assertEquals(payload, decoded)
     }
 
+    @Test
+    fun `plain join payload carries no encoding marker and bundle-only omits snapshot`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        // At/below the threshold the wire bytes are unchanged: no
+        // encoding marker field appears in a plain payload.
+        val plain = GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, null))
+        assertFalse(plain.contains("\"encoding\""))
+        assertFalse(plain.contains("\"snapshot\""))
+        val decoded = GroupChat.decodeJoinPayload(plain)
+        assertEquals(bundle, decoded!!.bundle)
+        assertNull(decoded.snapshot)
+    }
+
+    @Test
+    fun `gzip join payload round-trips with explicit marker`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        val record = sampleRecord()
+        val event = GroupControlEvent(
+            action = GroupControlEvent.ACTION_SNAPSHOT,
+            groupId = bundle.groupId,
+            ownerEpoch = 1,
+            ownerIdentity = bundle.ownerIdentity,
+            rosterRevision = 1L,
+            controlSequence = 0L,
+            previousRosterHash = "",
+            resultingRosterHash = bundle.rosterHash,
+            currentKeyVersion = 1,
+            deltaJson = GroupChat.encodeRecord(record)
+        ).withSignature(fakeSigner)!!
+        val payload = GroupJoinPayload(bundle, event)
+        val encoded = GroupChat.encodeJoinPayload(payload, gzip = true)
+        assertTrue(encoded.contains("\"encoding\":\"$GROUP_JOIN_ENCODING_GZIP\""))
+        assertEquals(payload, GroupChat.decodeJoinPayload(encoded))
+    }
+
+    @Test
+    fun `corrupt gzip unknown encoding and nested gzip join payloads are rejected`() {
+        val bundle = sampleBundle().withSignature(fakeSigner)!!
+        val encoded = GroupChat.encodeJoinPayload(
+            GroupJoinPayload(bundle, null), gzip = true
+        )
+        // Flip a Base64 char inside the data field.
+        val dataStart = encoded.indexOf("\"data\":\"") + 8
+        val flipped = encoded.substring(0, dataStart) +
+            (if (encoded[dataStart] == 'A') 'B' else 'A') +
+            encoded.substring(dataStart + 1)
+        assertNull(GroupChat.decodeJoinPayload(flipped))
+        // Unknown marker: fail closed, never sniff.
+        assertNull(
+            GroupChat.decodeJoinPayload(
+                encoded.replace(GROUP_JOIN_ENCODING_GZIP, "zstd")
+            )
+        )
+        // Nested gzip wrapper is not a payload.
+        val inner = GroupChat.encodeJoinPayload(GroupJoinPayload(bundle, null), gzip = true)
+        // Re-wrap the inner wrapper JSON as if it were a payload.
+        val nested = run {
+            val bytes = java.io.ByteArrayOutputStream().also { out ->
+                java.util.zip.GZIPOutputStream(out).use {
+                    it.write(inner.toByteArray(Charsets.UTF_8))
+                }
+            }.toByteArray()
+            "{\"encoding\":\"$GROUP_JOIN_ENCODING_GZIP\",\"data\":\"" +
+                java.util.Base64.getEncoder().encodeToString(bytes) + "\"}"
+        }
+        assertNull(GroupChat.decodeJoinPayload(nested))
+        // Garbage and a wrapper with no bundle.
+        assertNull(GroupChat.decodeJoinPayload("not json"))
+        assertNull(GroupChat.decodeJoinPayload("{\"encoding\":\"gzip\"}"))
+    }
+
+    @Test
+    fun `oversize decompressed join payload is rejected`() {
+        // A zip bomb: > cap of highly compressible bytes.
+        val bomb = ByteArray(GROUP_JOIN_MAX_DECOMPRESSED_BYTES + 1) { 'a'.code.toByte() }
+        val compressed = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(bomb) }
+        }.toByteArray()
+        val encoded = "{\"encoding\":\"$GROUP_JOIN_ENCODING_GZIP\",\"data\":\"" +
+            java.util.Base64.getEncoder().encodeToString(compressed) + "\"}"
+        assertNull(GroupChat.decodeJoinPayload(encoded))
+    }
+
+    @Test
+    fun `snapshot push threshold boundary`() {
+        assertEquals(100, GROUP_SNAPSHOT_PUSH_MAX_MEMBERS)
+        assertTrue(groupSnapshotPushToAll(3))
+        assertTrue(groupSnapshotPushToAll(GROUP_SNAPSHOT_PUSH_MAX_MEMBERS))
+        assertFalse(groupSnapshotPushToAll(GROUP_SNAPSHOT_PUSH_MAX_MEMBERS + 1))
+        assertFalse(groupSnapshotPushToAll(GROUP_MAX_MEMBERS))
+    }
+
     // MARK: - S2: removal cutoffs, roster deltas, removal notices
 
     @Test

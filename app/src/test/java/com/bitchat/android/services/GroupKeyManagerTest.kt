@@ -208,7 +208,7 @@ class GroupKeyManagerTest {
             assertTrue(payload!!.bundle.verifySignature(ownSigning) { sig, data, key ->
                 encryption.verifyEd25519Signature(sig, data, key)
             })
-            assertTrue(payload.snapshot.verifySignature(ownSigning) { sig, data, key ->
+            assertTrue(payload.snapshot!!.verifySignature(ownSigning) { sig, data, key ->
                 encryption.verifyEd25519Signature(sig, data, key)
             })
         }
@@ -776,7 +776,7 @@ class GroupKeyManagerTest {
             )!!
             assertEquals(3, payload.bundle.keyVersion)
             assertEquals(GroupChat.computeRosterHash(readded, 1, 3), payload.bundle.rosterHash)
-            val snapshotRecord = GroupChat.decodeRecord(payload.snapshot.deltaJson!!)!!
+            val snapshotRecord = GroupChat.decodeRecord(payload.snapshot!!.deltaJson!!)!!
             assertEquals(GroupMemberStatus.ACTIVE, snapshotRecord.memberForNoiseKey(keyB)!!.status)
             assertTrue(snapshotRecord.removalCutoffs.isEmpty())
         }

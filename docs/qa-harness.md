@@ -9,9 +9,10 @@ every CI via `testDebugUnitTest`.
   delivery to online phones, reconnect replay of broadcast events.
   DM events are deliver-and-drop (never replayed): that models the
   missed bundle/key DM push S3 pull recovery exists for, and keeps
-  retention bounded — a 500-member snapshot DM is ~187 KB and a
-  rotation fans out ~1000 of them, which OOM'd the CI test JVM when
-  every payload was stored (run 51175015990). The relay keeps only
+  retention bounded — before snapshot Option A a 500-member
+  snapshot DM was ~187 KB and a rotation fanned out ~1000 of them,
+  which OOM'd the CI test JVM when every payload was stored
+  (run 51175015990). The relay keeps only
   per-DM metadata (content head + exact byte count) for wire-size
   assertions, plus full copies of small DMs (friend/PoP/pull/bundle,
   <= 8 K chars) so scenarios can redeliver a genuine DM.
@@ -78,20 +79,30 @@ sizes to the test log:
   owner-signed 501-member roster — the test proves the receiver
   accepts it. Cap is owner-client politeness, not a protocol rule.
 - Roster delta at 500: remove 1, delta applies on sampled members,
-  roster hash matches the owner's. Wire sizes measured in-test:
-  delta ~0.8 KB, bundle ~0.6 KB, snapshot ~187 KB (full roster JSON).
-  A 187 KB snapshot DM may exceed some relays' event-size limits —
-  unverified against real relays, flagged for the S9 relay matrix.
+  roster hash matches the owner's. Wire sizes measured in-test
+  (snapshot Option A): delta ~0.8 KB, bundle-only DM <2 KB, gzip
+  bootstrap/pull snapshot DM ~50–160 KB (prefix + Base64url of the
+  gzip wrapper). The single-copy snapshot still exceeds a 64 KB
+  relay limit at 500 — chunking stays an S9 relay-matrix item.
 - Key rotation at 500: removed member cannot read the new epoch,
-  sampled members can. Fan-out measured in-test: 996 DMs
-  (bundle+snapshot × 498), ~93 MB of DM content per rotation in the
-  harness model (snapshot dominates). Real gift-wrap adds overhead.
+  sampled members can. Fan-out measured in-test after Option A:
+  498 bundle-only DMs, <1 MB total (was 996 DMs / ~93 MB when every
+  member got bundle+snapshot). Real gift-wrap adds overhead.
+- Missed delta at 500: bundle-only key lands, roster mismatch is
+  flagged, pull from the owner (gzip snapshot) reconciles.
+- Non-owner pull responder: relays its stored bundle-only payload
+  (key advances, roster still behind); owner pull then heals.
+- Bootstrap at 499→500: exactly one gzip snapshot DM (the added
+  member), 498 bundle-only DMs to existing members.
+- Threshold boundary: 100 members keeps the legacy
+  bundle+snapshot push; 101 pushes bundle-only + delta.
 - Offline heal: 50 members offline through a rotation, reconnect
   (delta replay heals roster, not key), pull heals all 50 to the
   current key.
 - Broadcast: 1 message decrypts on all 500 phones.
 
-Runtime: ~80 s for the 5 scale tests standalone on a 1.5-CPU VM
+Runtime: ~80 s for the original 5 scale tests standalone on a
+1.5-CPU VM (9 scale tests now)
 (group creation fan-out dominates, ~8 s per 500-group); CI runners
 should be faster. If it ever slows CI materially, move
 `QaScaleTest` to a nightly job rather than deleting it.

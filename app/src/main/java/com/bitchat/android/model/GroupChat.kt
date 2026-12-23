@@ -1,8 +1,15 @@
 package com.bitchat.android.model
 
 import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -67,6 +74,34 @@ const val GROUP_MAX_MEMBERS: Int = 500
 
 /** Creation-screen selection rule: the creator must select at least 2 invitees (creator + 2 = 3). */
 const val GROUP_MIN_INVITEES: Int = 2
+
+/**
+ * Snapshot push threshold (snapshot-size scope v1, Option A). At or
+ * below this roster size a membership change pushes bundle + full
+ * snapshot to every member exactly as before (old builds included;
+ * the snapshot DM stays under ~40 KB). Above it the snapshot is
+ * O(N) per member — O(N^2) fan-out, ~93 MB per rotation at 500, and
+ * a single copy crosses a 64 KB relay limit from ~175 members — so
+ * membership changes push a bundle-only DM to existing members plus
+ * the signed roster-delta broadcast, and the snapshot travels only
+ * to a newly added member (bootstrap) and in S3 pull responses,
+ * gzip-encoded (see [GroupChat.encodeJoinPayload]).
+ */
+const val GROUP_SNAPSHOT_PUSH_MAX_MEMBERS: Int = 100
+
+/** True when [rosterSize] keeps the legacy bundle+snapshot push to all members. */
+fun groupSnapshotPushToAll(rosterSize: Int): Boolean =
+    rosterSize <= GROUP_SNAPSHOT_PUSH_MAX_MEMBERS
+
+/** Explicit encoding marker value for a gzip join payload. Absent marker = plain JSON. */
+const val GROUP_JOIN_ENCODING_GZIP: String = "gzip"
+
+/**
+ * Decompressed-size cap for a gzip join payload. A 500-member
+ * snapshot payload is ~190 KB of JSON; 1 MB leaves generous headroom
+ * while bounding a zip-bomb DM. Oversize decompression fails closed.
+ */
+const val GROUP_JOIN_MAX_DECOMPRESSED_BYTES: Int = 1_000_000
 
 /** WeChat custom group-name limit (plan §1.5). Longer names are truncated at creation. */
 const val GROUP_NAME_MAX_CHARS: Int = 30
@@ -431,9 +466,19 @@ data class GroupRemovalNotice(
         return copy(signatureHex = signature.toHexString())
     }
 }
+/**
+ * What a bundle DM carries. [snapshot] is null in a bundle-only push
+ * (large groups above [GROUP_SNAPSHOT_PUSH_MAX_MEMBERS]): the signed
+ * bundle delivers the new key + roster hash, the roster itself
+ * arrives via the signed delta broadcast, and a member whose roster
+ * does not reconcile pulls a snapshot (S3). Bootstrap and pull
+ * responses always carry the snapshot. Gson omits a null snapshot,
+ * so a bundle+snapshot payload at/below the threshold encodes
+ * byte-identically to before this field became nullable.
+ */
 data class GroupJoinPayload(
     val bundle: GroupKeyBundle,
-    val snapshot: GroupControlEvent
+    val snapshot: GroupControlEvent? = null
 )
 
 /**
@@ -704,14 +749,94 @@ object GroupChat {
         }
     }
 
-    fun encodeJoinPayload(payload: GroupJoinPayload): String = gson.toJson(payload)
+    /**
+     * Encode a join payload. Plain (default) is the payload JSON
+     * exactly as before. With [gzip] the payload JSON is gzipped and
+     * wrapped as `{"encoding":"gzip","data":"<base64>"}` — the
+     * explicit marker is what a receiver keys on; there is no
+     * sniffing. Used for the snapshot-bearing sends that remain in
+     * large groups (bootstrap, pull response): ~187 KB of snapshot
+     * JSON at 500 members compresses to ~87 KB on the wire.
+     */
+    fun encodeJoinPayload(payload: GroupJoinPayload, gzip: Boolean = false): String {
+        val json = gson.toJson(payload)
+        if (!gzip) return json
+        val compressed = ByteArrayOutputStream().also { bytes ->
+            GZIPOutputStream(bytes).use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        }.toByteArray()
+        val wrapper = JsonObject()
+        wrapper.addProperty("encoding", GROUP_JOIN_ENCODING_GZIP)
+        wrapper.addProperty("data", Base64.getEncoder().encodeToString(compressed))
+        return gson.toJson(wrapper)
+    }
 
+    /**
+     * Decode a join payload, plain or gzip-wrapped. Fail closed:
+     * unknown encoding marker, corrupt gzip/Base64, nested gzip, a
+     * missing bundle, or decompressed output over
+     * [GROUP_JOIN_MAX_DECOMPRESSED_BYTES] all decode as null. A
+     * payload without the marker is plain JSON, exactly as old
+     * builds send it; a null snapshot (bundle-only) is valid here —
+     * whether bundle-only is acceptable is the consumer's call.
+     */
     fun decodeJoinPayload(json: String): GroupJoinPayload? {
         return try {
-            gson.fromJson(json, GroupJoinPayload::class.java)
+            val plain = unwrapJoinPayload(json) ?: return null
+            val payload = gson.fromJson(plain, GroupJoinPayload::class.java)
+                ?: return null
+            @Suppress("SENSELESS_COMPARISON")
+            if (payload.bundle == null) return null
+            payload.takeIf { isValidGroupId(it.bundle.groupId) }
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Plain payload JSON, decompressing the gzip wrapper when present; null = malformed. */
+    private fun unwrapJoinPayload(json: String): String? {
+        val root = try {
+            JsonParser.parseString(json)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!root.isJsonObject) return null
+        val obj = root.asJsonObject
+        if (!obj.has("encoding")) return json
+        val encoding = obj.get("encoding")?.takeIf { it.isJsonPrimitive }?.asString
+        if (encoding != GROUP_JOIN_ENCODING_GZIP) return null
+        val data = obj.get("data")?.takeIf { it.isJsonPrimitive }?.asString ?: return null
+        // Bound the compressed input too: a legitimate 500-member
+        // payload is ~87 KB of Base64; 2M chars is far beyond it.
+        if (data.length > 2_000_000) return null
+        val compressed = try {
+            Base64.getDecoder().decode(data)
+        } catch (_: Exception) {
+            return null
+        }
+        val decompressed = try {
+            GZIPInputStream(ByteArrayInputStream(compressed)).use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (out.size() + read > GROUP_JOIN_MAX_DECOMPRESSED_BYTES) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        val plain = String(decompressed, Charsets.UTF_8)
+        // No nesting: the inner payload must not itself be a wrapper.
+        val inner = try {
+            JsonParser.parseString(plain)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!inner.isJsonObject || inner.asJsonObject.has("encoding")) return null
+        return plain
     }
 
     /** Encode a group-records map (groupId → record) for DataManager prefs. */

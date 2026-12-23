@@ -16,6 +16,8 @@ import com.bitchat.android.model.GroupPullAckCodec
 import com.bitchat.android.model.GroupPullCodec
 import com.bitchat.android.model.GroupPullDecision
 import com.bitchat.android.model.GroupPullRequest
+import com.bitchat.android.model.GroupJoinPayload
+import com.bitchat.android.model.groupSnapshotPushToAll
 import com.bitchat.android.model.GroupRecord
 import com.bitchat.android.model.GroupRole
 import com.bitchat.android.model.GroupRosterDelta
@@ -126,6 +128,13 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
     val groupPlaintexts = mutableListOf<String>()
     var lastRosterOutcomeNeedsPull: Boolean = false
         private set
+    /** True after a bundle-only DM whose roster hash does not reconcile locally. */
+    var bundleOnlyRosterMismatch: Boolean = false
+        private set
+    /** Test seam: drop group broadcasts (models a missed delta). */
+    var muteGroupBroadcasts: Boolean = false
+    /** Last owner-signed join payload held for pull serving (production stored payload). */
+    private var storedJoinPayloadJson: String? = null
 
     // --- friend state ---
     /** nostr pubkey -> (noiseKeyHex, signingKeyHex) for accepted friends. */
@@ -223,8 +232,11 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
         currentKeyVersion = 1
         groupKeys[1] = ByteArray(32).also { random.nextBytes(it) }
         watchGroup(groupId)
+        // Bootstrap: every invitee has no prior roster, so all get
+        // bundle + snapshot (gzip above the threshold).
+        val contents = joinPayloadContents()
         for (member in record.activeMembers()) {
-            if (member.noiseKeyHex != noiseKeyHex) sendBundleAndSnapshot(member)
+            if (member.noiseKeyHex != noiseKeyHex) dm(member.nostrPubkeyHex, contents.first)
         }
         log.add("created group v1")
         return groupId
@@ -270,13 +282,32 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
         groupKeys[newKeyVersion] = ByteArray(32).also { random.nextBytes(it) }
         pruneKeys()
 
+        // Production order: bundle DM push first, then the delta
+        // broadcast sealed under the new key. Above the threshold
+        // only added/re-added members get the snapshot (gzip);
+        // existing members get bundle-only.
+        val large = !groupSnapshotPushToAll(resulting.members.size)
+        val addedKeys = delta.added.map { it.noiseKeyHex.lowercase() }.toSet()
+        val contents = joinPayloadContents()
+        for (member in resulting.activeMembers()) {
+            if (member.noiseKeyHex == noiseKeyHex) continue
+            val getsSnapshot = !large || member.noiseKeyHex.lowercase() in addedKeys
+            dm(member.nostrPubkeyHex, if (getsSnapshot) contents.first else contents.second)
+        }
         relay.publish(
             GROUP_BROADCAST_KIND, nostrPubkeyHex,
             mapOf("d" to listOf(old.groupId)),
             GroupChat.encodeControlEvent(event)
         )
-        for (member in resulting.activeMembers()) {
-            if (member.noiseKeyHex != noiseKeyHex) sendBundleAndSnapshot(member)
+        // Every-50 snapshot broadcast, at/below the threshold only.
+        if (!large && resulting.controlSequence % 50L == 0L &&
+            resulting.controlSequence > 0L
+        ) {
+            relay.publish(
+                GROUP_BROADCAST_KIND, nostrPubkeyHex,
+                mapOf("d" to listOf(old.groupId)),
+                GroupChat.encodeControlEvent(snapshotEvent())
+            )
         }
         log.add("membership change -> rev ${resulting.rosterRevision} key v$newKeyVersion")
     }
@@ -310,10 +341,19 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
         )
     }
 
-    /** Signed bundle + snapshot DM to one member (push and pull response share this). */
-    private fun sendBundleAndSnapshot(member: GroupMember) {
+    /** Owner adds a brand-new member (bootstrap snapshot to them only, above threshold). */
+    fun addMember(phone: FakePhone) {
+        val old = groupRecord!!
+        val entry = phone.memberEntry((old.members.maxOfOrNull { it.seq } ?: 0) + 1)
+        membershipChange(
+            newMembers = old.members + entry,
+            delta = GroupRosterDelta(added = listOf(entry))
+        )
+    }
+
+    private fun signedBundle(): GroupKeyBundle {
         val record = groupRecord!!
-        val bundle = GroupKeyBundle(
+        return GroupKeyBundle(
             groupId = record.groupId,
             keyVersion = currentKeyVersion,
             keyHex = groupKeys[currentKeyVersion]!!.qaHex(),
@@ -323,9 +363,11 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
             ownerIdentity = noiseKeyHex,
             previousKeyVersion = if (currentKeyVersion > 1) currentKeyVersion - 1 else 0
         ).withSignature { sign(it) }!!
-        dm(member.nostrPubkeyHex, GROUP_BUNDLE_DM_PREFIX + GroupChat.encodeBundle(bundle))
+    }
 
-        val snapshot = GroupControlEvent(
+    private fun snapshotEvent(): GroupControlEvent {
+        val record = groupRecord!!
+        return GroupControlEvent(
             action = GroupControlEvent.ACTION_SNAPSHOT,
             groupId = record.groupId,
             ownerEpoch = 1,
@@ -333,11 +375,43 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
             rosterRevision = record.rosterRevision,
             controlSequence = record.controlSequence,
             previousRosterHash = "",
-            resultingRosterHash = bundle.rosterHash,
+            resultingRosterHash = GroupChat.computeRosterHash(record, 1, currentKeyVersion)!!,
             currentKeyVersion = currentKeyVersion,
             deltaJson = GroupChat.encodeRecord(record)
         ).withSignature { sign(it) }!!
-        dm(member.nostrPubkeyHex, GroupChat.encodeControlEvent(snapshot))
+    }
+
+    /**
+     * DM contents for (full bundle+snapshot, bundle-only), built once
+     * per push. Full payload is gzip-encoded above the threshold,
+     * plain at/below it — production wire format: prefix +
+     * Base64url(payload JSON).
+     */
+    private fun joinPayloadContents(): Pair<String, String> {
+        val record = groupRecord!!
+        val bundle = signedBundle()
+        val fullJson = GroupChat.encodeJoinPayload(
+            GroupJoinPayload(bundle, snapshotEvent()),
+            gzip = !groupSnapshotPushToAll(record.members.size)
+        )
+        storedJoinPayloadJson = fullJson
+        fun content(json: String): String = GROUP_BUNDLE_DM_PREFIX +
+            Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(json.toByteArray(Charsets.UTF_8))
+        return content(fullJson) to
+            content(GroupChat.encodeJoinPayload(GroupJoinPayload(bundle)))
+    }
+
+    /** Test seam: send raw DM content to another phone. */
+    fun dmRaw(to: FakePhone, content: String) = dm(to.nostrPubkeyHex, content)
+
+    /** Current full join-payload DM content, gzip-encoded (for corruption tests). */
+    fun currentJoinDmContent(): String {
+        val json = GroupChat.encodeJoinPayload(
+            GroupJoinPayload(signedBundle(), snapshotEvent()), gzip = true
+        )
+        return GROUP_BUNDLE_DM_PREFIX + Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(json.toByteArray(Charsets.UTF_8))
     }
 
     /** Send one group message on kind 1001 under the current key. */
@@ -429,6 +503,10 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
 
     private fun onGroupBroadcast(event: RelayEvent) {
         if (event.authorPubkeyHex == nostrPubkeyHex) return
+        if (muteGroupBroadcasts) {
+            log.add("group broadcast dropped (muted test seam)")
+            return
+        }
         if (event.content.startsWith("{")) {
             onControlEvent(GroupChat.decodeControlEvent(event.content) ?: return)
             return
@@ -490,6 +568,9 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
             else -> applyRosterDelta(local, event)
         }
         lastRosterOutcomeNeedsPull = outcome.needsPull
+        if (outcome.record != null && !outcome.needsPull) {
+            bundleOnlyRosterMismatch = false
+        }
         if (outcome.record != null) {
             // Snapshot outcomes carry a freshly decoded full roster;
             // delta outcomes share the existing (already canonical)
@@ -506,9 +587,8 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
     private fun onDm(event: RelayEvent) {
         val content = event.content
         when {
-            content.startsWith(GROUP_BUNDLE_DM_PREFIX) -> onBundle(
-                GroupChat.decodeBundle(content.removePrefix(GROUP_BUNDLE_DM_PREFIX))
-                    ?: return
+            content.startsWith(GROUP_BUNDLE_DM_PREFIX) -> onJoinDm(
+                event.authorPubkeyHex, content
             )
             content.startsWith(GROUP_PULL_DM_PREFIX) -> onPullRequest(
                 event.authorPubkeyHex,
@@ -554,33 +634,159 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
         }
     }
 
-    private fun onBundle(bundle: GroupKeyBundle) {
+    /**
+     * Bundle DM receive, mirroring production `tryConsumeBundle`:
+     * Base64url payload JSON (gzip marker handled by the production
+     * codec), bundle+snapshot signature and hash verification, or
+     * bundle-only acceptance for a known group.
+     */
+    private fun onJoinDm(senderPubkeyHex: String, content: String) {
+        val payload = try {
+            val bytes = Base64.getUrlDecoder()
+                .decode(content.removePrefix(GROUP_BUNDLE_DM_PREFIX))
+            GroupChat.decodeJoinPayload(String(bytes, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        } ?: run {
+            log.add("bundle DM malformed/corrupt, dropped")
+            return
+        }
+        if (payload.snapshot == null) {
+            onBundleOnly(senderPubkeyHex, payload)
+        } else {
+            onBundleSnapshot(senderPubkeyHex, payload)
+        }
+    }
+
+    private fun storePayloadIfNewer(payload: GroupJoinPayload, snapshotBearing: Boolean) {
+        val stored = storedJoinPayloadJson?.let { GroupChat.decodeJoinPayload(it) }
+        val replace = stored == null ||
+            payload.bundle.keyVersion > stored.bundle.keyVersion ||
+            (payload.bundle.keyVersion == stored.bundle.keyVersion &&
+                payload.bundle.rosterRevision > stored.bundle.rosterRevision) ||
+            (snapshotBearing &&
+                payload.bundle.keyVersion == stored.bundle.keyVersion &&
+                payload.bundle.rosterRevision == stored.bundle.rosterRevision)
+        if (replace) {
+            val record = groupRecord
+            storedJoinPayloadJson = GroupChat.encodeJoinPayload(
+                payload,
+                gzip = record != null && !groupSnapshotPushToAll(record.members.size)
+            )
+        }
+    }
+
+    private fun onBundleSnapshot(senderPubkeyHex: String, payload: GroupJoinPayload) {
+        val bundle = payload.bundle
+        val snapshot = payload.snapshot!!
+        if (bundle.groupId != snapshot.groupId ||
+            snapshot.action != GroupControlEvent.ACTION_SNAPSHOT
+        ) {
+            log.add("bundle/snapshot mismatch, dropped")
+            return
+        }
+        val record = snapshot.deltaJson?.let { GroupChat.decodeRecord(it) } ?: run {
+            log.add("snapshot carries no valid record, dropped")
+            return
+        }
+        val ownerEntry = record.ownerEntry() ?: return
         val local = groupRecord
-        if (local == null) {
-            // First bundle: no local record yet; snapshot DM follows and
-            // establishes it. Hold the key, verify against the owner
-            // entry once the record lands is production glue — here the
-            // bundle is verified when a record exists, and the snapshot
-            // hash check binds record to bundle version.
-            groupKeys[bundle.keyVersion] = bundle.keyBytesOrNull() ?: return
-            currentKeyVersion = bundle.keyVersion
-            watchGroup(bundle.groupId)
-            log.add("bundle v${bundle.keyVersion} held (no record yet)")
+        // Sender authorization: owner push, or active-member relay
+        // for a known group with matching local owner (production).
+        val senderIsOwner = ownerEntry.nostrPubkeyHex == senderPubkeyHex
+        if (!senderIsOwner) {
+            if (local == null ||
+                !local.ownerNoiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true) ||
+                local.memberForNostrPubkey(senderPubkeyHex)?.status !=
+                GroupMemberStatus.ACTIVE ||
+                record.memberForNostrPubkey(senderPubkeyHex)?.status !=
+                GroupMemberStatus.ACTIVE
+            ) {
+                log.add("peer-served bundle not authorized, dropped")
+                return
+            }
+        }
+        if (local != null &&
+            !local.ownerNoiseKeyHex.equals(record.ownerNoiseKeyHex, ignoreCase = true)
+        ) {
+            log.add("snapshot owner differs from local, dropped")
             return
         }
-        val ownerSigningKey = local.ownerEntry()?.ed25519SigningKeyHex ?: return
-        if (!bundle.verifySignature(ownerSigningKey, verifyEd25519)) {
-            log.add("bundle v${bundle.keyVersion} bad owner signature, dropped")
+        val verifyKey = ownerEntry.ed25519SigningKeyHex
+        if (!bundle.verifySignature(verifyKey, verifyEd25519) ||
+            !snapshot.verifySignature(verifyKey, verifyEd25519)
+        ) {
+            log.add("bundle/snapshot bad owner signature, dropped")
             return
         }
-        if (bundle.keyVersion < currentKeyVersion) {
-            log.add("bundle v${bundle.keyVersion} stale, ignored")
+        val hash = GroupChat.computeRosterHash(record, bundle.ownerEpoch, bundle.keyVersion)
+        if (hash == null || hash != bundle.rosterHash ||
+            bundle.rosterRevision != record.rosterRevision ||
+            bundle.rosterRevision != snapshot.rosterRevision
+        ) {
+            log.add("bundle does not match snapshot state, dropped")
+            return
+        }
+        if (record.memberForNoiseKey(noiseKeyHex)?.status != GroupMemberStatus.ACTIVE) {
+            log.add("not an active member of snapshot roster, dropped")
+            return
+        }
+        if (local != null && record.rosterRevision < local.rosterRevision) {
+            log.add("stale snapshot rev ${record.rosterRevision}, dropped")
             return
         }
         groupKeys[bundle.keyVersion] = bundle.keyBytesOrNull() ?: return
-        currentKeyVersion = bundle.keyVersion
+        currentKeyVersion = maxOf(currentKeyVersion, bundle.keyVersion)
         pruneKeys()
-        log.add("bundle v${bundle.keyVersion} accepted")
+        groupRecord = canonicalize(record)
+        watchGroup(record.groupId)
+        bundleOnlyRosterMismatch = false
+        lastRosterOutcomeNeedsPull = false
+        storePayloadIfNewer(payload, snapshotBearing = true)
+        log.add("bundle+snapshot v${bundle.keyVersion} rev ${record.rosterRevision} accepted")
+    }
+
+    private fun onBundleOnly(senderPubkeyHex: String, payload: GroupJoinPayload) {
+        val bundle = payload.bundle
+        val local = groupRecord ?: run {
+            log.add("bundle-only for unknown group, dropped")
+            return
+        }
+        val ownerEntry = local.ownerEntry() ?: return
+        if (!bundle.ownerIdentity.equals(local.ownerNoiseKeyHex, ignoreCase = true) ||
+            local.memberForNostrPubkey(senderPubkeyHex)?.status !=
+            GroupMemberStatus.ACTIVE
+        ) {
+            log.add("bundle-only sender/owner not authorized, dropped")
+            return
+        }
+        if (!bundle.verifySignature(ownerEntry.ed25519SigningKeyHex, verifyEd25519)) {
+            log.add("bundle-only bad owner signature, dropped")
+            return
+        }
+        if (local.memberForNoiseKey(noiseKeyHex)?.status != GroupMemberStatus.ACTIVE) {
+            log.add("bundle-only but not active member, dropped")
+            return
+        }
+        if (bundle.keyVersion < currentKeyVersion ||
+            bundle.rosterRevision < local.rosterRevision
+        ) {
+            log.add("stale bundle-only v${bundle.keyVersion}, dropped")
+            return
+        }
+        groupKeys[bundle.keyVersion] = bundle.keyBytesOrNull() ?: return
+        currentKeyVersion = maxOf(currentKeyVersion, bundle.keyVersion)
+        pruneKeys()
+        storePayloadIfNewer(payload, snapshotBearing = false)
+        val matches = bundle.rosterRevision == local.rosterRevision &&
+            GroupChat.computeRosterHash(local, bundle.ownerEpoch, bundle.keyVersion) ==
+            bundle.rosterHash
+        bundleOnlyRosterMismatch = !matches
+        lastRosterOutcomeNeedsPull = !matches
+        log.add(
+            "bundle-only v${bundle.keyVersion} rev ${bundle.rosterRevision} " +
+                "accepted rosterMatches=$matches"
+        )
     }
 
     private fun onPullRequest(requesterPubkeyHex: String, request: GroupPullRequest) {
@@ -589,8 +795,27 @@ class FakePhone(val name: String, private val relay: FakeRelay) {
             record, requesterPubkeyHex, request, currentKeyVersion
         )) {
             is GroupPullDecision.Serve -> {
-                log.add("pull serve ${decision.requester.nickname}")
-                sendBundleAndSnapshot(decision.requester)
+                if (record.ownerNoiseKeyHex == noiseKeyHex) {
+                    log.add("pull serve ${decision.requester.nickname} (owner snapshot)")
+                    dm(decision.requester.nostrPubkeyHex, joinPayloadContents().first)
+                } else {
+                    val stored = storedJoinPayloadJson
+                    if (stored == null) {
+                        log.add("pull serve ${decision.requester.nickname}: no stored payload")
+                    } else {
+                        val kind = if (GroupChat.decodeJoinPayload(stored)?.snapshot == null) {
+                            "bundle-only"
+                        } else {
+                            "snapshot"
+                        }
+                        log.add("pull serve ${decision.requester.nickname} (stored $kind)")
+                        dm(
+                            decision.requester.nostrPubkeyHex,
+                            GROUP_BUNDLE_DM_PREFIX + Base64.getUrlEncoder().withoutPadding()
+                                .encodeToString(stored.toByteArray(Charsets.UTF_8))
+                        )
+                    }
+                }
             }
             is GroupPullDecision.DenyAlreadyCurrent -> {
                 log.add("pull ack already-current ${decision.requester.nickname}")
